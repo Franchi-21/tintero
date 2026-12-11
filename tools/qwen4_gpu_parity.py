@@ -1621,6 +1621,22 @@ def main():
                     print("  stderr:", (res_err + cache_err).strip())
                     all_ok = False
 
+        # Exercise multiple token tiles of the same expert and a non-windowed tail.
+        # The window changes scheduling only, so require exact logits as well as IDs.
+        for label, model in (("IQ3_XXS/IQ4_XS", extra_model), ("IQ2/3", lowbit_model)):
+            prompt = [(i * 11 + 5) % 120 for i in range(301)]
+            env = {"TINTERO_QWEN4_PREFILL_CHUNK": "64", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3",
+                   "TINTERO_QWEN4_DENSE_Q8": "1"}
+            ref_ids, ref_logits, _, _ = run_engine(
+                engine, model, prompt, 8, "gpu", tmp / "chunked.bin",
+                dict(env, TINTERO_QWEN4_PREFILL_WINDOW="0"))
+            ids, logits, _, _ = run_engine(
+                engine, model, prompt, 8, "gpu", tmp / "window.bin",
+                dict(env, TINTERO_QWEN4_PREFILL_WINDOW="256"))
+            ok = ref_ids == ids and logits.size > 0 and np.array_equal(ref_logits, logits)
+            print(f"[{'PASS' if ok else 'FAIL'}] {label} window vs chunked prefill")
+            all_ok &= ok
+
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.
         for chunk in (10, 40, 130):

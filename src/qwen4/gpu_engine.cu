@@ -8807,10 +8807,10 @@ __global__ void moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_e
                                               const int* __restrict__ active_experts = nullptr,
                                               const int* __restrict__ n_active = nullptr) {
 #if QWEN4_DEVICE_SM80
-    int expert = exp_begin + blockIdx.y;
+    int expert = exp_begin + blockIdx.z;
     if (active_experts) {
-        if (blockIdx.y >= *n_active) return;
-        expert = active_experts[blockIdx.y];
+        if (blockIdx.z >= *n_active) return;
+        expert = active_experts[blockIdx.z];
     }
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -8840,7 +8840,7 @@ __global__ void moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_e
     int8_t* dst_w_row = is_up ? s_wu[stage_row] : s_wg[stage_row];
     float* dst_d_row = is_up ? s_du[stage_row] : s_dg[stage_row];
 
-    for (int t0 = 0; t0 < count; t0 += kQ8TileTokens) {
+    for (int t0 = blockIdx.y * kQ8TileTokens; t0 < count; t0 += gridDim.y * kQ8TileTokens) {
         const int tokens = min(kQ8TileTokens, count - t0);
         const int tok_base = warp_n * 32;
         const int warp_tokens = max(0, min(32, tokens - tok_base));
@@ -8980,10 +8980,10 @@ __global__ void moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps
                                            const int* __restrict__ active_experts = nullptr,
                                            const int* __restrict__ n_active = nullptr) {
 #if QWEN4_DEVICE_SM80
-    int expert = exp_begin + blockIdx.y;
+    int expert = exp_begin + blockIdx.z;
     if (active_experts) {
-        if (blockIdx.y >= *n_active) return;
-        expert = active_experts[blockIdx.y];
+        if (blockIdx.z >= *n_active) return;
+        expert = active_experts[blockIdx.z];
     }
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -9008,7 +9008,7 @@ __global__ void moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps
     const bool live_row = row0 + stage_row < width;
     const uint8_t* down_row = down_exps + base + size_t(row0 + stage_row) * row_bytes;
 
-    for (int t0 = 0; t0 < count; t0 += kQ8DownTokens) {
+    for (int t0 = blockIdx.y * kQ8DownTokens; t0 < count; t0 += gridDim.y * kQ8DownTokens) {
         const int tokens = min(kQ8DownTokens, count - t0);
         const int tok_base = warp_n * 32;
         const int warp_tokens = max(0, min(32, tokens - tok_base));
@@ -17506,7 +17506,7 @@ struct GpuModel::Impl {
                 dispatch_quant(gate.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, grid_y), q8_block, 0, stream>>>(
+                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, 1, grid_y), q8_block, 0, stream>>>(
                             gate.data, up_data, gate.row_bytes, gate.expert_bytes,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
@@ -17558,7 +17558,7 @@ struct GpuModel::Impl {
                 dispatch_quant(down.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, grid_y), q8_block, 0, stream>>>(
+                        moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, 1, grid_y), q8_block, 0, stream>>>(
                             down.data, down.row_bytes, down.expert_bytes,
                             d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
@@ -18036,6 +18036,12 @@ struct GpuModel::Impl {
         const uint8_t* up_data = L.moe_fused ? (up.data + size_t(ff_dim) * up.row_bytes) : up.data;
         const dim3 q8_block(256);
         const dim3 f16_block(kTileRows * 2);
+        // A popular expert can receive several times the mean number of tokens. Distribute
+        // its independent token tiles across CTAs, keeping the grid bounded for sparse layers.
+        const auto tile_splits = [&](int tile) {
+            const int mean_tiles = (BM * k_used + n_experts * tile - 1) / (n_experts * tile);
+            return std::min(16, 4 * mean_tiles);
+        };
         const int acc_total = ((width & 3) == 0) ? (BM * (width >> 2)) : (BM * width);
 
         for (int e0 = 0; e0 < n_experts; e0 += slice_step) {
@@ -18057,7 +18063,7 @@ struct GpuModel::Impl {
                         dispatch_quant(gate.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, ne), q8_block, 0, stream>>>(
+                                moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, tile_splits(kQ8TileTokens), ne), q8_block, 0, stream>>>(
                                     gate.data, up_data, gate.row_bytes, gate.expert_bytes,
                                     d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
                                     d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
@@ -18092,7 +18098,7 @@ struct GpuModel::Impl {
                         dispatch_quant(down.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, ne), q8_block, 0, stream>>>(
+                                moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, tile_splits(kQ8DownTokens), ne), q8_block, 0, stream>>>(
                                     down.data, down.row_bytes, down.expert_bytes,
                                     d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                                     d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);

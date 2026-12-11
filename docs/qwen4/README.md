@@ -44,7 +44,7 @@ cmake --build build --target tintero -j
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The native presets serve one text request at a time with an 8,192-token context budget including the reply. They default to high reasoning and the [Qwen thinking-mode sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices): temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and repetition penalty 1. Set `"temperature": 0` in a request for greedy decoding.
+The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The native Q4_K_M presets serve one text request at a time with an 8,192-token context budget including the reply. They default to high reasoning and the [Qwen thinking-mode sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices): temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and repetition penalty 1. Set `"temperature": 0` in a request for greedy decoding.
 
 ```sh
 curl -sS http://127.0.0.1:8085/v1/chat/completions \
@@ -62,6 +62,22 @@ python3 tools/qwen4_native_check.py --engine build/tintero \
 The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
 
 The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens (2,048 on GPUs with at least 60 GiB of memory), with dense projections, Q4_K experts (`Q4_K × Q8_1` INT8 on Ampere and newer), GatedDeltaNet chunkwise WY updates and fused online-softmax attention on tensor cores. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded.
+
+## ISTA GSQ-RCO IQ3_XXS on CUDA
+
+The [IQ3_XXS preset](native-iq3-xxs.json) uses the embedded MTP head, Q8 KV, prefix reuse and a 131,072-token context limit. It reads the n-gram table from the second shard. Download both files from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and place them together under `models/`. On Linux, with the Hugging Face CLI installed and the CUDA engine built, run the following from the repository root.
+
+```sh
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+  Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --local-dir models
+ln -s ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+./tintero.sh --config docs/qwen4/native-iq3-xxs.json
+```
+
+The two files occupy about 37 GB on disk. With 10,600 MiB of free VRAM on an NVIDIA L4, the engine kept 11.28 GiB of routed experts in pinned host memory and cached 6.36 GiB on the GPU at a 16K context limit. Leave additional system memory for the OS, file cache and other buffers. The expert cache changes size with available memory and context use.
+
+The preset allows up to five MTP guesses per step. On the same L4, going from three to five raised median greedy decode from 115.15 to 121.65 tokens/s for a code continuation and from 117.65 to 125.00 for prose. Each setting ran four times per prompt with 256 output tokens, a 16K context limit and prefix reuse disabled. Both settings returned the same token IDs. These short continuations do not predict throughput for sampled chat or long prompts.
 
 ## Concurrent requests and prefix slots
 
