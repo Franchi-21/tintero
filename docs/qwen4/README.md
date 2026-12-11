@@ -75,6 +75,18 @@ ln -s ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0
 ./tintero.sh --config docs/qwen4/native-iq3-xxs.json
 ```
 
+The IQ3_XXS filename describes a mixed quantization. In the first shard, 66 of the 123 routed expert tensors use IQ3_S (7.09 GiB), 10 use IQ3_XXS (0.96 GiB) and the remaining 47 use IQ1_M, IQ2 variants or Q4_K. A GPU profile can therefore show more time in IQ3_S kernels while running this preset. To check a local shard, run this from the repository root.
+
+```sh
+python3 - <<'PYTHON'
+from collections import Counter
+from tools.gguf_reader import GGUFFile
+
+model = GGUFFile("models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+print(Counter(t.type_name for t in model.tensors if t.name.endswith("_exps.weight")))
+PYTHON
+```
+
 The two files occupy about 37 GB on disk. With 10,600 MiB of free VRAM on an NVIDIA L4, the engine kept 11.28 GiB of routed experts in pinned host memory and cached 6.36 GiB on the GPU at a 16K context limit. Leave additional system memory for the OS, file cache and other buffers. The expert cache changes size with available memory and context use.
 
 The preset allows up to five MTP guesses per step. On the same L4, going from three to five raised median greedy decode from 115.15 to 121.65 tokens/s for a code continuation and from 117.65 to 125.00 for prose. Each setting ran four times per prompt with 256 output tokens, a 16K context limit and prefix reuse disabled. Both settings returned the same token IDs. These short continuations do not predict throughput for sampled chat or long prompts.
