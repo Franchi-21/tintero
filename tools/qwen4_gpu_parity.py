@@ -1572,6 +1572,21 @@ def main():
             [(i * 7 + 3) % 120 for i in range(40)],
             [(i * 11 + 5) % 120 for i in range(24)],
         ]
+        # Isolate graph arithmetic from batch scheduling on a sparse prompt.
+        # The first logits precede verification, so compare the entire continuation.
+        for label, drafter, settings in (
+                ("DFlash2", dflash, {}),
+                ("MTP expert cache", draft, {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"})):
+            ids, _, _, _ = run_engine(engine, single, batch_prompts[1], 20, "gpu",
+                                      tmp / "verify_graph.bin", settings, drafter)
+            eager, _, _, _ = run_engine(engine, single, batch_prompts[1], 20, "gpu_nograph",
+                                        tmp / "verify_eager.bin", settings, drafter)
+            ok = len(ids) == 20 and ids == eager
+            print(f"[{'PASS' if ok else 'FAIL'}] {label} sparse verification, graph vs eager")
+            if not ok:
+                print("  graph:", ids, "eager:", eager)
+                all_ok = False
+
         if not test_batch_spec(engine, single, draft, tmp, "MTP FP32",
                                {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
             all_ok = False
