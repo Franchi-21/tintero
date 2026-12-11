@@ -1,6 +1,7 @@
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
 #include "dflash2.cuh"
+#include "doorbell.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
@@ -53,9 +54,6 @@ constexpr int kMaxPrefillWindow = 32768;
 constexpr int kDefaultPrefillWindow = 8192;
 // Maximum tokens per thread in register-resident multi-token GEMV kernels (no register spilling).
 constexpr int kGemvMaxTokens = 8;
-// Maximum tokens in a single verify() block (supports DFlash2 block_size up to 16) and decode/verify graphs.
-constexpr int kMaxVerifyTokens = 16;
-constexpr int kMaxTopExperts = 16;
 constexpr int kMaxMtpSteps = kGemvMaxTokens - 1;
 
 enum class KvMode : int {
@@ -6293,28 +6291,6 @@ __device__ __forceinline__ void dot_gate_up_multi(const uint8_t* gate, const uin
     dot_quant_rows<Q, NT>(up, xs, K, lane, 0, 1, up_out);
 }
 
-constexpr int kMaxMoePlanSlots = kMaxVerifyTokens * kMaxTopExperts;
-constexpr int kMaxDoorbellLayers = 64;
-constexpr uint32_t kDoorbellError = 0xFFFFFFFFu;
-constexpr int kMissGridBlocks = 116;
-
-struct MoeLayerPlan {
-    int n_unique_hits;
-    int n_misses;
-    int n_unique_misses;
-    int n_unique_all;
-    int u_hit_row[kMaxMoePlanSlots];
-    int u_hit_count[kMaxMoePlanSlots];
-    int u_hit_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
-    int u_miss_row[kMaxMoePlanSlots];
-    int u_miss_count[kMaxMoePlanSlots];
-    int u_miss_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
-    const uint8_t* u_slab[kMaxMoePlanSlots];
-    uint8_t u_is_host[kMaxMoePlanSlots];
-    int u_all_count[kMaxMoePlanSlots];
-    int u_all_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
-};
-
 struct SlabUpdate {
     int key;
     int row;
@@ -6382,166 +6358,6 @@ __global__ void moe_plan_slab_kernel(const int* __restrict__ exp_ids,
         }
     }
     plan->n_unique_all = nu;
-}
-
-struct alignas(64) DoorbellLayerSlot {
-    uint32_t gpu_seq;
-    uint32_t host_done;
-    int n_misses;
-    int all_count;
-    int n_updates;
-    int miss_experts[kMaxMoePlanSlots];
-    int miss_rows[kMaxMoePlanSlots];
-    int all_experts[kMaxMoePlanSlots];
-    int2 updates[kMaxMoePlanSlots * 2];
-};
-
-struct alignas(64) HostDoorbell {
-    uint32_t finish_seq;
-    int pad[15];
-    DoorbellLayerSlot layers[kMaxDoorbellLayers];
-};
-
-// Snapshot VRAM hit rows in parallel, deduplicate resident experts across M tokens, log routed IDs
-// to VRAM (zero PCIe writes on zero-miss layers), and ring the host doorbell ONLY on misses.
-__global__ void moe_plan_hits_doorbell_kernel(const int* __restrict__ exp_ids,
-                                              const int* __restrict__ layer_row_of,
-                                              int* __restrict__ hit_rows,
-                                              int* __restrict__ d_layer_all_experts,
-                                              MoeLayerPlan* __restrict__ plan,
-                                              DoorbellLayerSlot* __restrict__ db_layer,
-                                              const uint32_t* __restrict__ d_round_seq,
-                                              int count) {
-    __shared__ int s_exp[kMaxMoePlanSlots];
-    __shared__ int s_row[kMaxMoePlanSlots];
-    for (int i = threadIdx.x; i < count; i += blockDim.x) {
-        const int exp = exp_ids[i];
-        const int row = layer_row_of[exp];
-        s_exp[i] = exp;
-        s_row[i] = row;
-        hit_rows[i] = row;
-        if (d_layer_all_experts) d_layer_all_experts[i] = exp;
-    }
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-    int nh = 0;
-    int nm = 0;
-    int miss_exps[kMaxMoePlanSlots];
-    for (int slot = 0; slot < count; ++slot) {
-        const int exp = s_exp[slot];
-        const int row = s_row[slot];
-        if (row >= 0) {
-            int found = -1;
-            for (int u = 0; u < nh; ++u) {
-                if (plan->u_hit_row[u] == row) {
-                    found = u;
-                    break;
-                }
-            }
-            if (found >= 0) {
-                const int c = plan->u_hit_count[found];
-                if (c < kMaxVerifyTokens) {
-                    plan->u_hit_slots[found * kMaxVerifyTokens + c] = slot;
-                    plan->u_hit_count[found] = c + 1;
-                }
-            } else {
-                plan->u_hit_row[nh] = row;
-                plan->u_hit_count[nh] = 1;
-                plan->u_hit_slots[nh * kMaxVerifyTokens] = slot;
-                ++nh;
-            }
-        } else {
-            bool dup = false;
-            for (int j = 0; j < nm; ++j) {
-                if (miss_exps[j] == exp) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) miss_exps[nm++] = exp;
-        }
-    }
-    plan->n_unique_hits = nh;
-    plan->n_misses = nm;
-    plan->n_unique_misses = 0;
-    if (db_layer && nm > 0) {
-        db_layer->all_count = count;
-        for (int slot = 0; slot < count; ++slot) db_layer->all_experts[slot] = s_exp[slot];
-        db_layer->n_misses = nm;
-        for (int j = 0; j < nm; ++j) db_layer->miss_experts[j] = miss_exps[j];
-        __threadfence_system();
-        *reinterpret_cast<volatile uint32_t*>(&db_layer->gpu_seq) = *d_round_seq;
-    }
-}
-
-// Fast-path zero-miss exit; when misses exist, wait for host DMA completion, update d_row_of,
-// and group missed slots by unique uploaded VRAM row.
-__global__ void moe_wait_miss_doorbell_kernel(const int* __restrict__ exp_ids,
-                                              const int* __restrict__ hit_rows,
-                                              int* __restrict__ d_row_of,
-                                              const int* __restrict__ layer_row_of,
-                                              MoeLayerPlan* __restrict__ plan,
-                                              const DoorbellLayerSlot* __restrict__ db_layer,
-                                              const uint32_t* __restrict__ d_round_seq,
-                                              int count) {
-    if (threadIdx.x != 0) return;
-    if (plan->n_misses == 0) {
-        plan->n_unique_misses = 0;
-        return;
-    }
-    const uint32_t target = *d_round_seq;
-    uint32_t seen = 0;
-    do {
-        seen = *reinterpret_cast<const volatile uint32_t*>(&db_layer->host_done);
-    } while (seen != target && seen != kDoorbellError);
-    if (seen == kDoorbellError) {
-        plan->n_unique_misses = 0;
-        return;
-    }
-    __threadfence_system();
-    const int nu = *reinterpret_cast<const volatile int*>(&db_layer->n_updates);
-    for (int i = 0; i < nu; ++i) {
-        const int x = *reinterpret_cast<const volatile int*>(&db_layer->updates[i].x);
-        const int y = *reinterpret_cast<const volatile int*>(&db_layer->updates[i].y);
-        d_row_of[x] = y;
-    }
-    __threadfence();
-    const int nm_db = *reinterpret_cast<const volatile int*>(&db_layer->n_misses);
-    int nm_u = 0;
-    for (int slot = 0; slot < count; ++slot) {
-        if (hit_rows[slot] >= 0) continue;
-        const int exp = exp_ids[slot];
-        int row = layer_row_of[exp];
-        if (row < 0) {
-            for (int j = 0; j < nm_db; ++j) {
-                if (*reinterpret_cast<const volatile int*>(&db_layer->miss_experts[j]) == exp) {
-                    row = *reinterpret_cast<const volatile int*>(&db_layer->miss_rows[j]);
-                    break;
-                }
-            }
-        }
-        if (row < 0) continue;
-        int found = -1;
-        for (int u = 0; u < nm_u; ++u) {
-            if (plan->u_miss_row[u] == row) {
-                found = u;
-                break;
-            }
-        }
-        if (found >= 0) {
-            const int c = plan->u_miss_count[found];
-            if (c < kMaxVerifyTokens) {
-                plan->u_miss_slots[found * kMaxVerifyTokens + c] = slot;
-                plan->u_miss_count[found] = c + 1;
-            }
-        } else {
-            plan->u_miss_row[nm_u] = row;
-            plan->u_miss_count[nm_u] = 1;
-            plan->u_miss_slots[nm_u * kMaxVerifyTokens] = slot;
-            ++nm_u;
-        }
-    }
-    plan->n_unique_misses = nm_u;
 }
 
 __global__ void doorbell_finish_kernel(HostDoorbell* __restrict__ db, const uint32_t* __restrict__ d_round_seq) {
@@ -14502,14 +14318,14 @@ struct GpuModel::Impl {
                 d_round_all_experts.as<int>() + size_t(L.id) * kMaxMoePlanSlots,
                 d_moe_plan.as<MoeLayerPlan>(), static_cast<int>(count));
         } else if (use_doorbell) {
-            moe_plan_hits_doorbell_kernel<<<1, 64, 0, stream>>>(
+            moe_plan_hits_doorbell_kernel<<<1, doorbell_threads(count), 0, stream>>>(
                 d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(),
                 d_round_all_experts.as<int>() + size_t(L.id) * kMaxMoePlanSlots,
                 d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id],
                 d_round_seq.as<uint32_t>(), static_cast<int>(count));
         } else if (use_overlap) {
             if (use_grouped_overlap) {
-                moe_plan_hits_doorbell_kernel<<<1, 64, 0, stream>>>(
+                moe_plan_hits_doorbell_kernel<<<1, doorbell_threads(count), 0, stream>>>(
                     d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(), nullptr,
                     d_moe_plan.as<MoeLayerPlan>(), nullptr, nullptr, static_cast<int>(count));
             } else {
@@ -14953,9 +14769,7 @@ struct GpuModel::Impl {
                 launch_filtered_pass(std::true_type{}, slots, nullptr);
             }
             moe_wait_miss_doorbell_kernel<<<1, 32, 0, stream>>>(
-                d_exp_ids.as<int>(), d_hit_rows.as<int>(), d_row_of.as<int>(), L.slot_of(),
-                d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id],
-                d_round_seq.as<uint32_t>(), static_cast<int>(count));
+                d_row_of.as<int>(), d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id], d_round_seq.as<uint32_t>());
             launch_grouped_miss();
             moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                 d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
