@@ -590,10 +590,7 @@ struct GpuBuf {
 // Device math & quantized dot product primitives
 // ---------------------------------------------------------------------------
 
-__device__ __constant__ int8_t kIQ4NLValues[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10,
-       1,   13,  25,  38,  53,  69,  89, 113
-};
+using iq_lowbit::kIQ4NLValues;
 
 __device__ const uint32_t kIQ3XXSGrid[256] = {IK2_IQ3XXS_GRID};
 
@@ -6630,13 +6627,7 @@ __host__ __device__ constexpr int iq_dp4a_block_bytes(uint32_t q) {
     return q == QUANT_IQ3_XXS ? 98 : q == QUANT_IQ4_XS ? 136 : iq_lowbit::block_bytes(q);
 }
 
-__device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t q) {
-    uint32_t r = static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[q & 15u]));
-    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 8) & 15u])) << 8;
-    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 16) & 15u])) << 16;
-    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 24) & 15u])) << 24;
-    return static_cast<int32_t>(r);
-}
+using iq_lowbit::pack_iq4nl_4;
 
 template <Quant Q>
 __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, int g8,
