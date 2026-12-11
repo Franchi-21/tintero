@@ -95,6 +95,21 @@ On an L4 with 10,600 MiB free, distributing IQ expert work across token tiles ra
 
 Short prompts can produce different continuations after the parity fixes. With a 14-token prose prompt, the previous cached and fully resident builds diverged at generated token 14. With the fixes, the initial logits matched bit for bit and all 256 greedy tokens agreed between the two memory configurations.
 
+### L4 decode comparison
+
+Parallel expert grouping and CUDA byte permutations for IQ4_XS reduced decode time on the same mixed IQ3_XXS checkpoint. The table shows median tokens/s on one L4 with 10,600 MiB free before launch. Both builds used Q8 KV, five MTP steps and a 131,072-token context limit. Prefix reuse and saved expert profiles were disabled.
+
+| Prompt and sampling | Before (7b163d5a) | After (6457c704) |
+| --- | ---: | ---: |
+| Prose, greedy | 108.1 | 117.9 |
+| Code, greedy | 125.5 | 136.6 |
+| Prose, sampled | 70.4 | 78.6 |
+| Code, sampled | 105.3 | 114.1 |
+
+Each launch alternated a 21-token code prompt and a 14-token prose prompt twice, generating 256 tokens per request. Decode timing excludes the first token. The greedy launches ran in A–B–B–A order after two 8,192-token prefills per launch. The sampled launches ran in B–A–A–B order from a fresh process with temperature 1, top-k 20, top-p 0.95 and seed 42. Each median covers four runs, including the first sampled run of B at 52.6 tokens/s for prose and 79.7 for code. Output IDs matched across builds for every paired request. Median 8,192-token prefill stayed flat at 2,413 versus 2,411 tokens/s.
+
+In a separate capacity check, both builds processed 131,040 input tokens and generated 32 tokens at the 131,072-position limit. First-token logits matched byte for byte and all 32 token IDs agreed. The input repeated a 32,768-token sequence, so the check measures capacity and numerical parity only.
+
 ## Concurrent requests and prefix slots
 
 Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
