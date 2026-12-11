@@ -4150,8 +4150,8 @@ __global__ void recurrent_deltanet_decode_kernel(const float* __restrict__ qkv,
     const float* v_g = qkv + 2 * key_width + head * dim;
     const float* z_g = z + head * dim;
 
-    __shared__ float sq[256];
-    __shared__ float sk[256];
+    __shared__ __align__(16) float sq[256];
+    __shared__ __align__(16) float sk[256];
     __shared__ float sout[256];
 
     for (int i = tid; i < dim; i += blockDim.x) {
@@ -13859,17 +13859,24 @@ struct GpuModel::Impl {
             const int N = L.idx_q_proj.rows;
             const int K = L.idx_q_proj.width;
             const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
-            for (int off = 0; off < M; off += kGemvMaxTokens) {
-                const int cnt = std::min(kGemvMaxTokens, M - off);
-                dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
-                    with_token_count(cnt, [&](auto nt) {
-                        gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<N, dim3(32, nwarps), 0, qs>>>(
-                            L.idx_q_proj.data, L.idx_q_proj.row_bytes,
-                            d_hidden.as<float>() + size_t(off) * K,
-                            d_idx_q.as<float>() + size_t(off) * N,
-                            K, N, cnt, d_pos.as<int>(), M, L.pool_size, L.top_pools);
+            // Match eager verification when the index query uses Q8 activations.
+            if (M <= kGemvMaxTokens && tensor_cores && cc_major >= 8 && L.idx_q_proj.type == QUANT_Q8_0 &&
+                K % 256 == 0 && L.idx_q_proj.on_gpu) {
+                if (qs == stream) dense_linear(L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M);
+                else launch_hidden_proj_on_qs(L.idx_q_proj, d_idx_q.as<float>());
+            } else {
+                for (int off = 0; off < M; off += kGemvMaxTokens) {
+                    const int cnt = std::min(kGemvMaxTokens, M - off);
+                    dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
+                        with_token_count(cnt, [&](auto nt) {
+                            gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<N, dim3(32, nwarps), 0, qs>>>(
+                                L.idx_q_proj.data, L.idx_q_proj.row_bytes,
+                                d_hidden.as<float>() + size_t(off) * K,
+                                d_idx_q.as<float>() + size_t(off) * N,
+                                K, N, cnt, d_pos.as<int>(), M, L.pool_size, L.top_pools);
+                        });
                     });
-                });
+                }
             }
             qsa_q_norm_rope_kernel<<<dim3(L.index_heads, M), 32, 0, qs>>>(
                 d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
@@ -14425,7 +14432,11 @@ struct GpuModel::Impl {
                                   (M <= kMaxVerifyTokens) && (h_doorbell != nullptr) && (L.id < kMaxDoorbellLayers);
         // A cache-mode graph runs the hit pass alone, so its arithmetic is that of a step
         // without misses on the host-driven path.
-        const bool use_overlap = !use_slab && !use_doorbell && cached && !expert_lora && !batch_verify && (M <= kMaxVerifyTokens) &&
+        // The split hit/miss path uses GEMV. Keep the resident prefill arithmetic
+        // when a short chunk is already large enough for tensor cores.
+        const bool prefill_mma = !verifying && !batch_decode && !batch_verify && !cold_prune &&
+                                 tensor_cores && M >= moe_mma_min_m(L.down_exps.type);
+        const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !expert_lora && !batch_verify && (M <= kMaxVerifyTokens) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
         const bool use_grouped_overlap = grouped_moe && !batch_decode && !batch_verify && !graph_rows && !cold_prune && (M >= 2) && (M <= kMaxVerifyTokens) &&
@@ -14611,7 +14622,8 @@ struct GpuModel::Impl {
         const uint8_t* up_exps_data = L.moe_fused ? (gate_tv.data + size_t(ff_dim) * gate_tv.row_bytes) : up_tv.data;
         // Gate/up read RMSNorm'd hidden (well-conditioned for Q8_1 __dp4a, already quantized for Q8_0 shexp).
         // Down stays in exact FP32 to avoid quantizing outlier-heavy post-SwiGLU activations.
-        const bool iq_dp4a_gate_up = !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+        // Single-row resident decode uses the unquantized hidden vector.
+        const bool iq_dp4a_gate_up = !batch_decode && M >= 2 && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
                                      (width % 256 == 0) && gate_tv.type == up_tv.type &&
                                      (iq_lowbit::is_type(gate_tv.type) ||
                                       (is_iq_dp4a_type(gate_tv.type) && dense_k_q8_enabled(width)));
@@ -17459,7 +17471,12 @@ struct GpuModel::Impl {
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
-        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        // On short IQ3_XXS chunks, rounding post-SwiGLU outliers to Q8 can
+        // change routing in later layers. Keep tensor cores but use FP16 for down.
+        const bool short_iq3 = M < 32 && down.type == QUANT_IQ3_XXS;
+        const bool down_i8 = allow_i8 && !short_iq3 &&
+                             (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) &&
+                                              (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
         const bool grouped_gate_i8 = gate_i8 && (M < moe_mma_gate_min_m(gate.type));
         if (!grouped_gate_i8 || !down_i8) {
             d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
@@ -18719,8 +18736,23 @@ struct GpuModel::Impl {
     }
 
     void verify_batch(const std::vector<GpuModel::VerifyRow>& rows) {
+        // A final token without a draft uses the single-row MoE arithmetic.
+        // Keep it out of the quantized multi-token group.
+        if (rows.size() > 1 && std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.count == 1; })) {
+            std::vector<GpuModel::VerifyRow> multi;
+            multi.reserve(rows.size());
+            for (const auto& row : rows) {
+                if (row.count == 1) verify_group({row});
+                else multi.push_back(row);
+            }
+            if (!multi.empty()) verify_group(multi);
+            return;
+        }
+        if (!rows.empty()) verify_group(rows);
+    }
+
+    void verify_group(const std::vector<GpuModel::VerifyRow>& rows) {
         const int S = static_cast<int>(rows.size());
-        if (S == 0) return;
         const bool any_live_lora = !live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed;
         if (S == 1) {
             const auto& row = rows.front();
