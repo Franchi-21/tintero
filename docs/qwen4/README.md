@@ -89,7 +89,11 @@ PYTHON
 
 The two files occupy about 37 GB on disk. With 10,600 MiB of free VRAM on an NVIDIA L4, the engine kept 11.28 GiB of routed experts in pinned host memory and cached 6.36 GiB on the GPU at a 16K context limit. Leave additional system memory for the OS, file cache and other buffers. The expert cache changes size with available memory and context use.
 
-The preset allows up to five MTP guesses per step. On the same L4, going from three to five raised median greedy decode from 115.15 to 121.65 tokens/s for a code continuation and from 117.65 to 125.00 for prose. Each setting ran four times per prompt with 256 output tokens, a 16K context limit and prefix reuse disabled. Both settings returned the same token IDs. These short continuations do not predict throughput for sampled chat or long prompts.
+The preset allows up to five MTP guesses per step. In an earlier tuning run before the parity fixes, going from three to five raised median greedy decode from 115.15 to 121.65 tokens/s for a code continuation and from 117.65 to 125.00 for prose. Each setting ran four times per prompt with 256 output tokens, a 16K context limit and prefix reuse disabled. Both settings returned the same token IDs. These short continuations do not predict throughput for sampled chat or long prompts.
+
+On an L4 with 10,600 MiB free, distributing IQ expert work across token tiles raised median prefill throughput from 2,290 to 2,357 tokens/s (+2.9%) on one 8,192-token prompt. Both builds included the same parity fixes. Each ran twice in an A–B–B–A sequence, processing the prompt twice per launch with prefix reuse disabled, a 131,072-token context limit, 1,024-token chunks and an 8,192-token window. A separate greedy check produced bit-identical first logits and the same 64 output tokens. This measures the prefill change on that workload only.
+
+Short prompts can produce different continuations after the parity fixes. With a 14-token prose prompt, the previous cached and fully resident builds diverged at generated token 14. With the fixes, the initial logits matched bit for bit and all 256 greedy tokens agreed between the two memory configurations.
 
 ## Concurrent requests and prefix slots
 
