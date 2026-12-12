@@ -241,6 +241,23 @@ The two builds accepted 175 of 243 proposals for prose and 200 of 231 for code. 
 
 In separate checks at 8,192 and 131,040 input tokens, both builds produced bit-identical final prompt logits and the same 32 generated IDs. The longer input repeated a 32,768-token sequence. This tests numerical parity on that input only.
 
+#### Cost of strict verification by batch width
+
+An instrumented build of `6e8b66e0` replayed proposals on an L4 with 10,600 MiB free, the ISTA IQ3_XXS checkpoint, Q8 KV and a 131,072-token context limit. Only the first row below measures normal generation. The other rows supply proposals from a file before timing begins. The target still verifies each batch and selects every emitted ID.
+
+| Proposal source | Prose (tokens/s) | Code (tokens/s) |
+|---|---:|---:|
+| Live MTP, five steps, threshold 0.55, draft vocabulary 90,112 | 117.8 | 142.3 |
+| Replay of those same proposals, including rejected tokens | 125.0 | 153.6 |
+| Same rounds with the rejected tails removed in advance | 140.2 | 162.8 |
+| Seven correct proposals per round whenever space permits | 213.3 | 204.5 |
+
+The third row keeps the original 80 rounds for prose and 55 for code. The last row uses the known answer to finish in 32 rounds. To reach 160 tokens/s on prose and 180 on code with this last schedule, a drafter could spend at most 12.44 and 5.30 ms per round respectively, assuming perfect acceptance and unchanged verifier performance.
+
+A separate sweep varied batch width from one to eight, counting the current token as the first row. Fitting a line to the median verification time at each width gave 15.22 ms plus 3.21 ms per proposal for prose and 15.39 ms plus 3.33 ms per proposal for code. The largest absolute residual was 0.43 ms. These fits describe the two short prompts tested.
+
+Rates use median warm decode time for 255 tokens following the first token. The live run had two warm repetitions and each replay had three. All outputs matched greedy single-token decoding over 256 IDs. Replay used seven snapshot slots and live MTP used five. Both runs cached 5,911 experts. Prefix reuse, suffix drafting and saved expert profiles were disabled.
+
 #### External drafter on the mixed IQ3_XXS checkpoint
 
 One L4 run with 10,600 MiB free compared the embedded MTP head against Q8_0 DFlash2. Each process generated 256 tokens for code and prose twice. The table shows the second request per prompt in tokens/s, with Q8 KV, a 131,072-token context limit, prefix reuse off and suffix drafting off.
