@@ -8,6 +8,9 @@
 
 namespace qwen4 {
 
+struct DraftVocab;
+class DraftFifo;
+
 using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
 
 struct DraftStep {
@@ -110,6 +113,8 @@ public:
     int draft_steps() const;
     int suffix_limit() const;
     int draft(int token);
+    const DraftVocab& draft_vocab() const;
+    int sync_draft_fifo(DraftFifo& fifo);
     int draft_vocab_limit() const;
     // state_only permits an empty result when the caller already has a direct suffix draft.
     std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false);

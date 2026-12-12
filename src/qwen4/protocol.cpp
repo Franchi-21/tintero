@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
 #include "prefix_windows.hpp"
@@ -667,6 +668,15 @@ struct Session {
         if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
             throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
+        std::optional<DraftFifo> fifo;
+        int fifo_updates = 0, fifo_rows = 0;
+        double fifo_setup_ms = 0, fifo_enqueue_ms = 0;
+        if (draft_steps && gpu_model->draft_vocab().fifo) {
+            const auto t0 = Clock::now();
+            fifo.emplace(gpu_model->draft_vocab());
+            for (int tok : req.prompt) fifo->push(tok);
+            fifo_setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        }
         // Use the full draft vocabulary while any of the last 32 input or emitted IDs
         // is outside the configured range. Target verification is unchanged.
         const int draft_limit = draft_steps ? gpu_model->draft_vocab_limit() : 0;
@@ -750,6 +760,7 @@ struct Session {
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
             out.push_back(id);
+            if (fifo) fifo->push(id);
             if (draft_limit && id >= draft_limit) full_vocab_until = req.prompt.size() + out.size() + lookback;
             if (use_suffix) suffix.append(id);
             if (stream) {
@@ -955,6 +966,14 @@ struct Session {
             const int want_total = std::min(max_ctx_drafts, max_lim_drafts);
             const int want_mtp = std::min(draft_steps, want_total);
             const auto t_d0 = Clock::now();
+            if (fifo) {
+                const int uploaded = gpu_model->sync_draft_fifo(*fifo);
+                if (uploaded >= 0) {
+                    ++fifo_updates;
+                    fifo_rows += uploaded;
+                    fifo_enqueue_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+                }
+            }
             const bool limit_vocab = draft_limit && read + 1 >= full_vocab_until;
             int batch[kMaxVerifyTokens];
             batch[0] = id;
@@ -1048,6 +1067,10 @@ struct Session {
             std::fflush(stderr);
         }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
+            if (fifo) {
+                std::fprintf(stderr, "qwen4 draft fifo: updates=%d rows=%d setup_ms=%.3f enqueue_ms=%.3f\n",
+                             fifo_updates, fifo_rows, fifo_setup_ms, fifo_enqueue_ms);
+            }
             const int hist_n = std::clamp(dflash_drafting ? (gpu_model->draft_max_tokens() + 1) : suffix_max_extra + 2, 8, kMaxDflashVerify);
             std::fprintf(stderr,
                          "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
