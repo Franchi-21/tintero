@@ -680,6 +680,12 @@ def is_ik2(engine) -> bool:
     return info.get("engine_kind") == "ik2" or info.get("engine") in ("ik2", "ik2-metal")
 
 
+@dataclasses.dataclass(frozen=True)
+class Qwen4SystemPrefix:
+    tokens: int
+    template_id: str
+
+
 def has_request_ablation(engine) -> bool:
     info = getattr(engine, "info", None) or {}
     return info.get("ablate") == 1 and info.get("ablate_per_request") == 1
@@ -1383,6 +1389,9 @@ class StrataEngine:
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
+        system = (sampling or {}).get("_qwen4_system")
+        if not embeddings and isinstance(system, Qwen4SystemPrefix) and self.info.get("system_prefix"):
+            keys += f" system_prefix={system.tokens}:{system.template_id}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
@@ -2667,6 +2676,35 @@ class Service:
         prompt, plain = unmark_literals(prompt, self.literals)
         return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
 
+    def _qwen4_system_prefix(self, messages, tools, kwargs, ids):
+        """Prove the leading system turns can be rendered without any conversation data."""
+        chunk = (getattr(self.engine, "info", None) or {}).get("system_prefix")
+        if not isinstance(chunk, int) or chunk <= 0 or len(ids) <= chunk or not getattr(self.template, "qwen4", False):
+            return None
+        first = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
+        if first == len(messages) or messages[first].get("role") != "user":
+            return None
+        # Some templates require a user message. Render with a placeholder
+        # and stop before its header. Literal role markers remain plain text.
+        probe = messages[:first] + [{"role": "user", "content": "."}]
+        marked, marked_tools, changed = mark_literals(probe, tools, self.literals)
+        try:
+            rendered = self.template.render(marked, tools=marked_tools, **kwargs)
+        except Exception:
+            return None  # This template needs more than the leading turns.
+        text, marker, _ = rendered.partition("<|im_start|>user\n")
+        if not marker or not text.startswith("<|im_start|>system\n") or not text.endswith("<|im_end|>\n"):
+            return None
+        if changed:
+            text, plain = unmark_literals(text, self.literals)
+            prefix = self.tok.encode(text, parse_special=True, plain=plain)
+        else:
+            prefix = self.tok.encode(text, parse_special=True)
+        if len(prefix) < chunk or prefix != ids[:len(prefix)]:
+            return None
+        tag = hashlib.sha256(self.template.source.encode("utf-8")).hexdigest()
+        return Qwen4SystemPrefix(len(prefix), tag)
+
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
@@ -3181,6 +3219,7 @@ class Service:
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
+        kwargs.pop("_qwen4_system", None)
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
@@ -3227,6 +3266,10 @@ class Service:
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        if not media:
+            hint = self._qwen4_system_prefix(messages, tools, kwargs, ids)
+            if hint is not None:
+                given["_qwen4_system"] = hint
         combined = None
         with contextlib.ExitStack() as preparation:
             if media:
@@ -4567,6 +4610,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                                              guard=svc._loop_guard_on(sampling), media_stream=media_stream)
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
+        sampling["_qwen4_system"] = kw.get("_qwen4_system")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
@@ -5597,6 +5641,7 @@ def make_handler(svc: Service):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
+                sampling["_qwen4_system"] = kw.get("_qwen4_system")
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
@@ -5683,7 +5728,8 @@ def make_handler(svc: Service):
                     return
                 if kw.get("_prefill"):
                     req = {**req, "_prefill": kw["_prefill"]}
-                req = {**req, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+                req = {**req, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
+                       "_qwen4_system": kw.get("_qwen4_system")}
                 _debug_req(req["_api"], req, messages, tools, max_new, thinking, len(ids))
                 if anthropic:
                     items = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)

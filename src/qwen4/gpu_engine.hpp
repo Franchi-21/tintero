@@ -69,6 +69,7 @@ public:
         int boundary = 0;
     };
     size_t snapshot_bytes(int boundary);
+    size_t checkpoint_bytes(int position);
     PrefixSnapshot snapshot_prefix(int boundary);
     void import_prefix(const PrefixSnapshot& snapshot);
     void load_lora(uint64_t generation, const std::string& spec);
@@ -77,7 +78,8 @@ public:
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
     Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
-    Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1, CandidateRows* top20 = nullptr);
+    Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
+                      CandidateRows* top20 = nullptr, int system_at = -1);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
 
     // Drafting with the MTP head or DFlash2 drafter, when the weights include one.

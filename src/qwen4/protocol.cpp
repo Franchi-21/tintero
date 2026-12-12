@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
+#include "system_prefix.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 #include "../spec_metrics.hpp"
@@ -189,6 +190,7 @@ struct Request {
     bool ablate = false;
     uint64_t lora_generation = 0;
     std::string image_file;
+    std::string system_hint;
     int limit = 0;
     std::vector<int> prompt, stops;
     SampleCfg sampling;
@@ -281,6 +283,7 @@ struct Session {
         std::vector<std::array<int, 3>> positions;
         std::vector<ImageKey> images;
         GpuModel::PrefixSnapshot snapshot;
+        SystemPrefixKey system_key;
 
         size_t bytes() const {
             return sizeof(Prefix) + tokens.capacity() * sizeof(int) + logits.capacity() * sizeof(float) +
@@ -289,6 +292,7 @@ struct Session {
         }
     };
     Prefix prefix;
+    SystemPrefixCache systems;
     bool live_lora = false;
     size_t lora_cache_budget = 0;
     struct Variant {
@@ -337,6 +341,8 @@ struct Session {
                     weights.unload_lora(generation);
                 }
                 if (resident_prefix && resident_prefix->generation == generation) resident_prefix.reset();
+                if (prefix_lora_generation == generation) prefix = {};
+                systems.unload(generation);
                 saved_prefixes.remove_if([&](const auto& entry) { return entry.first.generation == generation; });
             }
             std::printf("LORA_OK %zu\n", saved_prefix_bytes());
@@ -388,8 +394,9 @@ struct Session {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d\n",
-                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context);
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d system_prefix=%d\n",
+                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
+                    systems.budget ? gpu_model->prefill_chunk_size() : 0);
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
         std::putchar('\n');
@@ -458,9 +465,18 @@ struct Session {
         using Point = GpuModel::PrefixPoint;
         size_t reused = 0;
         Vec logits;
-        const size_t shared = cache &&
+        const auto system_key = cache && systems.budget && rid.empty() && images.empty()
+            ? SystemPrefixKey::parse(req.system_hint, req.prompt, chunk_sz, req.lora_generation, req.ablate)
+            : SystemPrefixKey{};
+        size_t shared = cache &&
             (archive || (prefix_ablate == req.ablate && prefix_lora_generation == req.lora_generation))
             ? shared_prefix(plan, images, req.prompt) : 0;
+        // A live checkpoint must respect the same template and system key
+        // as a parked checkpoint, even when two templates emit identical IDs.
+        if (shared && (prefix.system_key.position || system_key.position) &&
+            (prefix.system_key != system_key || shared < system_key.tokens)) shared = 0;
+        const auto* system_hit = system_key.position ? systems.find(system_key, req.prompt) : nullptr;
+        std::optional<SystemPrefixCache::Entry> staged_system;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -476,13 +492,22 @@ struct Session {
             // pools below either point are still those of the shared tokens.
             const bool from_end = shared && shared == prefix.tokens.size() && shared % chunk_sz == 0;
             const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary && total > prefix.boundary;
+            const size_t resident = from_end ? prefix.tokens.size() : (from_boundary ? prefix.boundary : 0);
+            const bool from_system = system_hit && system_key.position > resident;
             // Reading on overwrites KV rows and both saved states. Forget the old prompt first,
             // so a request that fails or is cancelled part-way leaves nothing to restore.
-            if (archive && (from_end || from_boundary) && resident_prefix != variant)
+            if (archive && !from_system && (from_end || from_boundary) && resident_prefix != variant)
                 gpu_model->import_prefix(prefix.snapshot);
             resident_prefix.reset();
             prefix = {};
-            if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
+            if (from_system) {
+                const auto t0 = Clock::now();
+                gpu_model->import_prefix(*system_hit);
+                reused = gpu_model->restore_prefix(Point::PromptEnd);
+                std::fprintf(stderr, "qwen4 system prefix: restored=%zu bytes=%zu load_ms=%.3f\n",
+                             reused, system_hit->data.size(),
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            } else if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
             else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
             else {
                 if (!rid.empty()) gpu_model->forget_prefix();
@@ -501,6 +526,9 @@ struct Session {
             // The last chunk boundary before the end of the prompt.
             const size_t boundary = (total - 1) / chunk_sz * chunk_sz;
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
+            const size_t system_bytes = !system_hit && system_key.position > reused
+                ? gpu_model->checkpoint_bytes(static_cast<int>(system_key.position)) : 0;
+            const size_t save_at = systems.fits(system_key, system_bytes) ? system_key.position : 0;
             size_t read = reused;
             for (size_t off = reused; off < total && !stop; off += step_w) {
                 if (live_lora) select_lora(req.lora_generation);
@@ -509,9 +537,21 @@ struct Session {
                 const bool is_last = (off + n == total);
                 const int ckpt_at = (cache && boundary > off && boundary < off + n)
                     ? static_cast<int>(boundary - off) : -1;
+                const bool capture = save_at > off && save_at <= off + n;
+                const int system_at = capture && save_at < off + n ? static_cast<int>(save_at - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
-                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates);
+                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at);
                 read = off + n;
+                if (capture && !stop) {
+                    const auto t0 = Clock::now();
+                    if (save_at == read) gpu_model->save_prefix(Point::PromptEnd);
+                    staged_system = systems.stage(system_key, req.prompt, system_bytes,
+                                                  [&] { return gpu_model->snapshot_prefix(0); });
+                    if (staged_system)
+                        std::fprintf(stderr, "qwen4 system prefix: staged=%zu bytes=%zu save_ms=%.3f\n",
+                                     save_at, system_bytes,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                }
                 if (stream) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
                     write_line("PP", rid, "%zu %zu %.3f %.1f %zu", read, total, ms, 1000. * (read - reused) / ms, reused);
@@ -522,6 +562,7 @@ struct Session {
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
                 prefix.tokens = req.prompt;
+                prefix.system_key = system_key;
                 prefix_ablate = req.ablate;
                 prefix_lora_generation = req.lora_generation;
                 prefix.positions = std::move(positions);
@@ -902,6 +943,10 @@ struct Session {
             id = next;
         }
         if (stop) reason = "cancel";
+        else if (staged_system) {
+            systems.publish(std::move(*staged_system));
+            std::fprintf(stderr, "qwen4 system prefix: %zu/%zu host bytes\n", systems.bytes(), systems.budget);
+        }
         if (use_suffix && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
             std::fprintf(stderr,
                          "qwen4 suffix: confirm_win=%d direct_win=%d extra_proposed=%d extra_accepted=%d\n",
@@ -972,6 +1017,7 @@ struct Session {
             const auto key = word.substr(0, eq), value = word.substr(eq + 1);
             if (key == "stop_token") req.stops.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
+            else if (key == "system_prefix") req.system_hint = value;
             else if (key == "lora_generation" && live_lora) req.lora_generation = parse_generation(value);
             else if (key == "ablate") {
                 if (value != "0" && value != "1")
@@ -1376,6 +1422,8 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
         session.live_lora = live_lora;
         session.lora_cache_budget = lora_cache_budget;
+        if (serve && !batch_enabled && gpu_model && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_PREFIX"))
+            session.systems.budget = size_t(env_int("TINTERO_QWEN4_SYSTEM_PREFIX_MIB", 0, 16384)) << 20;
         std::fprintf(stderr, "tintero: native Qwen4 CUDA (%s), %lld transformer blocks, ctx=%d\n",
                      use_cpu_ref ? "cpu-ref" : "gpu-resident",
                      static_cast<long long>(weights.integer("qwen4exp.block_count")), context);

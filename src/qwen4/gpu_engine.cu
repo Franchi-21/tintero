@@ -13061,11 +13061,15 @@ struct GpuModel::Impl {
         }
     }
 
+    size_t checkpoint_bytes(int position) {
+        size_t bytes = prefix_state_bytes();
+        prefix_kv(position, [&](void*, size_t n) { bytes += n; });
+        return bytes;
+    }
+
     size_t snapshot_bytes(int boundary) {
         const auto& end = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
-        size_t bytes = prefix_state_bytes() * (boundary ? 2 : 1);
-        prefix_kv(end.position, [&](void*, size_t n) { bytes += n; });
-        return bytes;
+        return checkpoint_bytes(end.position) + (boundary ? prefix_state_bytes() : 0);
     }
 
     template <class Copy>
@@ -19763,7 +19767,8 @@ struct GpuModel::Impl {
     // `prefill_chunk` so every layer's routed experts are uploaded to VRAM once per W tokens
     // instead of once per `prefill_chunk` tokens, while keeping scratch memory and arithmetic
     // shapes identical to `run_chunk`. The MTP block reads the window last, in the same subchunks.
-    Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1, CandidateRows* compact = nullptr) {
+    Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1,
+                   CandidateRows* compact = nullptr, int system_at = -1) {
         PleReadAhead ahead;
         PleReadAhead* reader = nullptr;
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
@@ -19780,6 +19785,7 @@ struct GpuModel::Impl {
             Vec out;
             for (int off = 0; off < W; off += prefill_chunk) {
                 if (checkpoint_at > 0 && off == checkpoint_at) save_prefix(PrefixPoint::ChunkBoundary);
+                if (system_at > 0 && off == system_at) save_prefix(PrefixPoint::PromptEnd);
                 const int chunk = std::min(prefill_chunk, W - off);
                 const bool is_last = (off + chunk == W);
                 out = run_chunk(tokens + off, chunk, need_logits && is_last, is_last ? compact : nullptr, false, reader);
@@ -19827,15 +19833,25 @@ struct GpuModel::Impl {
         }
 
         const int M = prefill_chunk;
-        PrefixState* ckpt = nullptr;
-        std::vector<size_t> layer_ckpt_off;
-        if (checkpoint_at > 0 && checkpoint_at < W) {
-            if (checkpoint_at % M != 0) {
+        // PromptEnd is available until the entire prompt has been read. Borrow
+        // it for the system snapshot without splitting a layer-major window.
+        auto prepare_checkpoint = [&](int at, PrefixPoint point) -> PrefixState* {
+            if (at <= 0 || at >= W) return nullptr;
+            if (at % M != 0)
                 throw std::logic_error("Qwen4 GPU: in-window prefix checkpoint must align to prefill_chunk");
-            }
-            ckpt = &prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)];
-            ckpt->position = -1;
-            ckpt->data.alloc(prefix_state_bytes());
+            auto& state = prefix_states[static_cast<int>(point)];
+            state.position = -1;
+            state.data.alloc(prefix_state_bytes());
+            return &state;
+        };
+        auto* boundary = prepare_checkpoint(checkpoint_at, PrefixPoint::ChunkBoundary);
+        auto* system = prepare_checkpoint(system_at, PrefixPoint::PromptEnd);
+        auto capture = [&](int at, auto copy) {
+            if (boundary && at == checkpoint_at) copy(boundary);
+            if (system && at == system_at) copy(system);
+        };
+        std::vector<size_t> layer_ckpt_off;
+        if (boundary || system) {
             // The order of prefix_buffers().
             layer_ckpt_off.resize(layers.size());
             size_t off = d_ple_prev.bytes + (has_mtp ? row_bytes_f : 0);
@@ -19913,7 +19929,7 @@ struct GpuModel::Impl {
                     run_combine(L.id, cnt);
                     flush_combine(cnt);
                     tick(kCombine, W);
-                    if (ckpt && sub + cnt == checkpoint_at) {
+                    capture(sub + cnt, [&](PrefixState* ckpt) {
                         if (L.has_ple && d_ple_prev.bytes) {
                             check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>(), d_ple_prev.ptr, d_ple_prev.bytes,
                                                        cudaMemcpyDeviceToDevice, stream), "save window ple_prev");
@@ -19925,7 +19941,7 @@ struct GpuModel::Impl {
                                                        cudaMemcpyDeviceToDevice, stream), "save window layer prefix");
                             off += buf->bytes;
                         }
-                    }
+                    });
                 }
             }
             const bool layer_prefetched = finish_prefetch_layer_experts_for_window(L, W, pf);
@@ -20003,7 +20019,7 @@ struct GpuModel::Impl {
                 run_mtp(tokens + sub, cnt, win_start + sub, false);
                 check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, rows + size_t(cnt - 1) * ch, row_bytes_f,
                                            cudaMemcpyDeviceToDevice, stream), "keep window last residual");
-                if (ckpt && sub + cnt == checkpoint_at) {
+                capture(sub + cnt, [&](PrefixState* ckpt) {
                     check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>() + d_ple_prev.bytes, d_mtp_h.ptr, row_bytes_f,
                                                cudaMemcpyDeviceToDevice, stream), "save window MTP residual");
                     size_t off = layer_ckpt_off[n_layers];
@@ -20013,12 +20029,13 @@ struct GpuModel::Impl {
                                                    cudaMemcpyDeviceToDevice, stream), "save window MTP prefix");
                         off += buf->bytes;
                     }
-                }
+                });
                 tick(kDraft, W);
             }
         }
         if (host_store.active) host_store.maybe_start_bg_warm();
-        if (ckpt) ckpt->position = win_start + checkpoint_at;
+        if (boundary) boundary->position = win_start + checkpoint_at;
+        if (system) system->position = win_start + system_at;
         return out_logits;
     }
 
@@ -20053,6 +20070,7 @@ void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
 size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(boundary); }
+size_t GpuModel::checkpoint_bytes(int position) { return impl_->checkpoint_bytes(position); }
 GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
 void GpuModel::import_prefix(const PrefixSnapshot& snapshot) { impl_->import_prefix(snapshot); }
 void GpuModel::load_lora(uint64_t generation, const std::string& spec) { impl_->load_lora(generation, spec); }
@@ -20095,7 +20113,8 @@ Vec GpuModel::step(int token, bool logits, CandidateRows* compact) {
     }
     return impl_->run_chunk(&token, 1, logits, compact);
 }
-Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at, CandidateRows* compact) {
+Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at,
+                            CandidateRows* compact, int system_at) {
     if (count <= 0) return {};
     if (count == 1 && logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
         return impl_->step_decode(tokens[0], compact);
@@ -20105,12 +20124,13 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
     for (int off = 0; off < count; off += step_w) {
         const int w = std::min(step_w, count - off);
         const bool is_last = (off + w == count);
-        int local_ckpt = -1;
-        if (checkpoint_at >= 0) {
-            if (checkpoint_at == off && off > 0) impl_->save_prefix(PrefixPoint::ChunkBoundary);
-            else if (checkpoint_at > off && checkpoint_at < off + w) local_ckpt = checkpoint_at - off;
-        }
-        out = impl_->run_window(tokens + off, w, logits && is_last, local_ckpt, is_last ? compact : nullptr);
+        auto local_point = [&](int at, PrefixPoint point) {
+            if (at == off && off > 0) impl_->save_prefix(point);
+            return at > off && at < off + w ? at - off : -1;
+        };
+        const int boundary = local_point(checkpoint_at, PrefixPoint::ChunkBoundary);
+        const int system = local_point(system_at, PrefixPoint::PromptEnd);
+        out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system);
     }
     return out;
 }

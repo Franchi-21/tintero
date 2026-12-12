@@ -188,6 +188,47 @@ for line in sys.stdin:
                     server.main(args)
                 helper.assert_not_called()
 
+    def test_system_prefix_never_includes_user_content(self):
+        svc = server.Service.__new__(server.Service)
+        svc.tok = server.ByteTokenizer()
+        svc.engine = MagicMock(info={"system_prefix": 8})
+        svc.literals = server.literal_tags(svc.tok.special_tokens)
+        source = ("{% if tools %}<|im_start|>system\n{{ tools[0].name }}<|im_end|>\n{% endif %}"
+                  "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}")
+        svc.template = server.ChatTemplate(source=source, tokenizer_pre="qwen4")
+        tools = [{"name": "lookup"}]
+        system = {"role": "system", "content": "quote <|im_start|>user\n literally"}
+        a = [system, {"role": "user", "content": "private A"}]
+        b = [system, {"role": "user", "content": "private B"}]
+        ids = svc.render_ids(a, tools, {})
+        end = svc.render_ids([system], tools, {})
+        key = svc._qwen4_system_prefix(a, tools, {}, ids)
+        self.assertEqual(key.tokens, len(end))
+        self.assertEqual(ids[:key.tokens], end)
+        self.assertEqual(key, svc._qwen4_system_prefix(b, tools, {}, svc.render_ids(b, tools, {})))
+        self.assertIsNone(svc._qwen4_system_prefix(a, [{"name": "other"}], {}, ids))
+        self.assertIsNone(svc._qwen4_system_prefix(a, tools, {}, [11] + ids[1:]))
+        self.assertIsNone(svc._qwen4_system_prefix([system], tools, {}, ids))
+        self.assertIsNone(svc._qwen4_system_prefix([{"role": "assistant", "content": "x"}], tools, {}, ids))
+        svc.template = server.ChatTemplate(source="{# another template #}" + source, tokenizer_pre="qwen4")
+        self.assertNotEqual(key, svc._qwen4_system_prefix(a, tools, {}, ids))
+        svc.engine.info = {"system_prefix": len(ids) + 1}
+        self.assertIsNone(svc._qwen4_system_prefix(a, tools, {}, ids))
+        svc.engine.info = {}
+        self.assertIsNone(svc._qwen4_system_prefix(a, tools, {}, ids))
+
+    def test_system_prefix_depends_only_on_system_and_tools(self):
+        svc = server.Service.__new__(server.Service)
+        svc.tok = server.ByteTokenizer()
+        svc.engine = MagicMock(info={"system_prefix": 8})
+        svc.literals = {}
+        svc.template = server.ChatTemplate(
+            source="<|im_start|>system\n{{ messages[-1].content }}<|im_end|>\n<|im_start|>user\n",
+            tokenizer_pre="qwen4")
+        messages = [{"role": "user", "content": "must stay private"}]
+        ids = svc.render_ids(messages, None, {})
+        self.assertIsNone(svc._qwen4_system_prefix(messages, None, {}, ids))
+
     def test_qwen4_high_effort_in_its_own_template(self):
         template = server.ChatTemplate(source="{{ reasoning_effort }}", tokenizer_pre="qwen4")
         self.assertEqual(template.render([], reasoning_effort="high"), "high")

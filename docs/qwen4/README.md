@@ -96,6 +96,28 @@ python3 tools/qwen4_batch_bench.py --http --url http://127.0.0.1:8085 --widths 2
 
 AMD RDNA 3 cards build the same engine through HIP; see [HIP.md](HIP.md).
 
+### Keep system instructions and tools across conversations
+
+The serial native Qwen4 text server can keep complete, chunk-aligned system checkpoints in host RAM. This helps when agents share a long system prompt and tool definitions but send different histories. The default budget is zero. To try it, set both variables before launching the server.
+
+```sh
+export TINTERO_QWEN4_PREFIX=1
+export TINTERO_QWEN4_SYSTEM_PREFIX_MIB=384
+```
+
+The Python server renders the leading system messages and tools independently with a placeholder user, verifies the resulting IDs against the actual prompt and stops before the first user header. The engine checks the Qwen4 turn markers and matches all system IDs, including the final partial chunk. It saves only the checkpoint at the last complete chunk, with the KV rows, scales, pooled keys, recurrent state and MTP state needed to resume. No user turn, assistant output or tool result enters this extra cache. The existing last-prompt cache still operates normally.
+
+The cache belongs to one loaded model. Its key includes the template fingerprint, LoRA generation and block projection mode. Unloading an adapter discards its entries. A cancelled request never publishes a checkpoint. Only successful text requests with an unambiguous Qwen4 system prefix are eligible. Multiple active or parked slots, images, CPU reference mode and DFlash2 bypass this feature. Direct native clients must supply a trusted `system_prefix=<token-count>:<sha256-of-template-source>` hint on `GEN` when the engine advertises a positive `INFO system_prefix` chunk size. Omit it for raw completions.
+
+The 0–16384 MiB budget is separate from the live LoRA archive and covers the retained host entries. An entry that cannot fit is skipped. Least recently used entries are evicted before a new transfer. The ordinary device checkpoints take priority when they cover at least as many tokens. The first call pays for the snapshot, so this is most useful for repeated long prefixes. The engine logs bytes, save and load time, and the number of tokens restored.
+
+Run the following check on an idle GPU with a Qwen4-35B-A3B GGUF. It starts two serial processes in sequence, uses 512-token chunks and a 2,048-token prefill window, and checks reuse, first logits and generated IDs against cold prefill.
+
+```sh
+python3 tools/qwen4_system_prefix_check.py --engine build/tintero \
+  --model /path/to/stock.gguf --logs /tmp/qwen4-system-check
+```
+
 ## Drafting with the MTP head
 
 Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the server with the MTP preset, or pass the file to the engine with `--draft`:
