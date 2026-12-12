@@ -586,6 +586,7 @@ struct Session {
         const bool coupled = dflash_drafting && env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
         const double draft_cutoff = coupled ? dflash_min_p() : 0.0;
         const bool serial_verify = env_flag("TINTERO_QWEN4_SERIAL_VERIFY");
+        const bool fast_verify = drafting && !env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
         if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
             throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
@@ -695,13 +696,19 @@ struct Session {
         while (id >= 0 && !stop) {
             if (spec_metrics_on) pending_metrics.emit();
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
-            if (serial_verify) {
-                // A second, causally invisible row selects the same Q8 kernels as
-                // multi-row verification. Never sample it or retain its state.
+            if (serial_verify || (fast_verify && static_cast<int>(out.size()) + 1 == limit)) {
+                // A one-row tail would switch to single-token math. prepare() reserves
+                // room for the last output, so the discarded padding row always fits.
                 const int rows[2] = {id, 0};
-                const size_t read = req.prompt.size() + out.size() - 1;
-                const int count = read + 1 < static_cast<size_t>(context) ? 2 : 1;
-                verify_rows = gpu_model->verify(rows, count, compact);
+                const auto t_v0 = spec_metrics_on ? Clock::now() : Clock::time_point{};
+                if (rid.empty()) verify_rows = gpu_model->verify(rows, 2, compact);
+                else {
+                    co_yield BatchYield::verify(slot, req.lora_generation, rows, 2, &verify_rows, compact);
+                    if (stop) break;
+                }
+                if (spec_metrics_on && !serial_verify)
+                    record_window({0, 0, false, 0.0,
+                                   std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count()}, false);
                 gpu_model->keep(1);
                 id = pick_row(verify_rows, 0);
                 continue;

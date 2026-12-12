@@ -1126,6 +1126,30 @@ def test_draft_vocab(engine, tmp):
             changed |= a["drafts"] != b["drafts"]
     ok &= changed
     print(f"[{'PASS' if ok else 'FAIL'}] MTP draft vocabulary fallback and single-token parity")
+    return test_fast_verify_tail(engine, tmp, model, draft, env, [low, high, [3000] + low]) and ok
+
+
+def test_fast_verify_tail(engine, tmp, model, draft, env, prompts):
+    """Shortening a request must preserve the corresponding serial Q8 prefix."""
+    settings = dict(env, TINTERO_QWEN4_VERIFY_DECODE_MATH="0", TINTERO_QWEN4_MTP_STEPS="5",
+                    TINTERO_QWEN4_DRAFT_VOCAB="0", TINTERO_QWEN4_SERIAL_VERIFY="0")
+    cases = [(sample, ",".join(map(str, prompt)))
+             for sample in ("temperature=0", "temperature=1 top_k=20 top_p=0.95 seed=42")
+             for prompt in prompts]
+    lengths = (2, 3, 7, 16, 17)
+    lines = [f"GEN 17 {sample} {prompt}" for sample, prompt in cases]
+    _, refs = serve_requests(engine, model, lines, tmp, dict(settings, TINTERO_QWEN4_SERIAL_VERIFY="1"), draft)
+    requests = [f"GEN {n} {sample} {prompt}" for n in lengths for sample, prompt in cases]
+    _, results = serve_requests(engine, model, requests, tmp, settings, draft)
+    ok = len(refs) == len(lines) and len(results) == len(requests)
+    for i, row in enumerate(results):
+        batch, case = divmod(i, len(cases))
+        if case >= len(refs) or batch >= len(lengths):
+            return False
+        ref, n = refs[case], lengths[batch]
+        ok &= not (ref["error"] or row["error"])
+        ok &= len(ref["ids"]) == 17 and row["ids"] == ref["ids"][:n]
+    print(f"[{'PASS' if ok else 'FAIL'}] Q8 MTP output limits preserve serial prefixes")
     return ok
 
 
