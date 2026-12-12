@@ -209,6 +209,22 @@ On an L4 with 10,600 MiB free, Q8 KV and five MTP steps, median warm throughput 
 
 Across nine additional prompts, four greedy runs per prompt reduced total decode time by 1.0%. The Spanish and Chinese prompts showed no gain. All 36 greedy outputs and 18 sampled outputs (temperature 1, top-k 20, top-p 0.95, seed 42) matched single-token decoding over 128 tokens. The sampled runs had inconsistent verification times, so they only establish parity.
 
+#### Cumulative strict verification results
+
+The first strict implementation (`784acc62`) and `1e780075` ran on the same L4 with 10,600 MiB free, Q8 KV and a 131,072-token context limit. Both used five MTP steps, a 0.55 threshold and single-token verification arithmetic. The newer build used the IQ3_XXS preset's larger routed batch and lazy expert loading plus the optional 90,112-token draft vocabulary. These figures measure the combined changes since the first strict build. The default MTP path uses different arithmetic.
+
+| Warm median (tokens/s) | First strict build | Updated strict build | Change |
+|---|---:|---:|---:|
+| English prose | 89.7 | 112.5 | +25.4% |
+| Code | 108.2 | 138.0 | +27.6% |
+| 8,192-token prefill | 2,811 | 3,147 | +12.0% |
+
+Eight processes ran in ABBA then BAAB order with prefix reuse, suffix drafting and saved expert profiles disabled. Each processed the 8,192-token prompt three times with 32 output tokens, then alternated code and prose three times each with 256 greedy output tokens. Medians use the last two requests per prompt in each process. Decode timing excludes the first token. All 48 short-prompt outputs matched the single-token reference IDs. All 24 long-prompt outputs agreed across builds.
+
+The two builds accepted 175 of 243 proposals for prose and 200 of 231 for code. Median verification time per response fell from 2,538 to 2,028 ms for prose and from 2,090 to 1,648 ms for code. Verification still took about 89% of decode time on both prompts.
+
+In separate checks at 8,192 and 131,040 input tokens, both builds produced bit-identical final prompt logits and the same 32 generated IDs. The longer input repeated a 32,768-token sequence. This tests numerical parity on that input only.
+
 #### External drafter on the mixed IQ3_XXS checkpoint
 
 One L4 run with 10,600 MiB free compared the embedded MTP head against Q8_0 DFlash2. Each process generated 256 tokens for code and prose twice. The table shows the second request per prompt in tokens/s, with Q8 KV, a 131,072-token context limit, prefix reuse off and suffix drafting off.
