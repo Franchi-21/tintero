@@ -147,7 +147,7 @@ The preprocessed device source for `ik2_matmul_kernels.cu` also matched `main` o
 
 The original and Prefill presets use the same IQ4_NL model, greedy decoding and the direct answer channel. This is a small regression fixture with eight questions per subject. The code questions test Python output prediction. They do not measure writing programs or solving tasks with a reasoning budget.
 
-Run from the repository root with the dependencies used by `tests/ik2_multiple_choice.py`. The output directory holds the raw responses and per-question JSONL scores. Use `--engine PATH` to test a separate build or `--score PATH` to rescore a matching engine log. Keep each run in a separate directory.
+Run from the repository root with the dependencies used by `tests/ik2_multiple_choice.py`. The output directory holds the raw responses and per-question JSONL scores. Use `--engine PATH` to test a separate build or `--score PATH` to rescore a matching engine log. Keep each run in a separate directory. The script rejects overlapping reference and output logs, including hard links and symlinks, before writing any files.
 
 ```sh
 python3 tests/ik2_r9700.py docs/inkling2-mini/ik2-mini-gfx1201.json /tmp/r9700-original

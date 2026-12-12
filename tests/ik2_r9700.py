@@ -56,9 +56,20 @@ def main():
     args = parser.parse_args()
     cfg = json.loads(args.preset.read_text())
     folder = args.output
+    raw = args.score or folder / "engine.log"
+    names = ("short", "prefix", "long") if args.extended else ("short", "prefix")
+    outputs = [folder / "background.jsonl"]
+    outputs.extend(folder / f"{name}.{ext}" for name in names for ext in ("log", "jsonl"))
+    for option, source, targets in (("--compare", args.compare, [raw, *outputs]), ("--score", args.score, outputs)):
+        if source is None:
+            continue
+        if not source.is_file():
+            parser.error(f"{option} needs an existing log file: {source}")
+        for path in targets:
+            if path.exists() and source.samefile(path):
+                parser.error(f"{option} and {path} refer to the same file")
     folder.mkdir(parents=True, exist_ok=True)
     suites = list(cases(cfg["tokenizer"], folder, args.extended))
-    raw = args.score or folder / "engine.log"
     if not args.score:
         options = cfg["args"]
         options[options.index("--max-context") + 1] = "131072" if args.extended else "32768"
