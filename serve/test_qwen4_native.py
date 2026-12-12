@@ -165,6 +165,23 @@ for line in sys.stdin:
             self.assertEqual(service._completion_budget(14, None), 131050)
             self.assertEqual(service._completion_budget(14, 256), 256)
 
+    def test_iq3_code_preset_keeps_model_and_sampling(self):
+        presets = ROOT / "docs/qwen4"
+        stock = json.loads((presets / "native-iq3-xxs.json").read_text())
+        coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
+        extra = {
+            "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
+            "TINTERO_QWEN4_DRAFT_VOCAB": "98304",
+            "TINTERO_QWEN4_SUFFIX_EDIT": "1",
+            "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
+            "TINTERO_QWEN4_PREFIX_SPREAD": "1",
+        }
+        env = server.child_env(coding)
+        for key, value in extra.items():
+            self.assertEqual(env[key], value)
+        stock["env"].update(extra)
+        self.assertEqual(coding, stock)
+
     def test_vision_preset_handshake_and_model_override(self):
         class EngineLaunched(Exception):
             pass

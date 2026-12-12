@@ -75,6 +75,14 @@ ln -s ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0
 ./tintero.sh --config docs/qwen4/native-iq3-xxs.json
 ```
 
+For code completions and repeated edits on a memory-constrained GPU, try the [IQ3_XXS coding preset](native-iq3-xxs-code.json) with the same model files.
+
+```sh
+./tintero.sh --config docs/qwen4/native-iq3-xxs-code.json
+```
+
+It keeps the 131,072-token context, sampling settings and full target vocabulary. MTP searches 98,304 draft rows when the last 32 tokens are within that range. The expert cache chooses victims by age and frequency when all offloaded experts fit in host RAM. The suffix drafter tracks single-token renames, and three checkpoints spread across a long prompt take about 192 MiB of extra host RAM. To switch back, restart with `native-iq3-xxs.json`.
+
 The IQ3_XXS filename describes a mixed quantization. In the first shard, 66 of the 123 routed expert tensors use IQ3_S (7.09 GiB), 10 use IQ3_XXS (0.96 GiB) and the remaining 47 use IQ1_M, IQ2 variants or Q4_K. A GPU profile can therefore show more time in IQ3_S kernels while running this preset. To check a local shard, run this from the repository root.
 
 ```sh
@@ -305,6 +313,24 @@ done
 
 On an L4 with 10,600 MiB free, IQ3_XXS, Q8 KV, lazy cache warmup and no prefix reuse, warm prefill rose from 1,715 to 3,270 tokens/s. Decode fell from 144 to 134 tokens/s. Mean time for the complete edit fell from 5.66 to 3.46 seconds across two warm runs per setting. One 131,040-token edit with 32 output tokens took 82.58 seconds with chunked prefill and 43.92 seconds with windowed prefill. Both lengths matched the seeded serial Q8 reference. Measure total latency on your own prompt and output lengths, especially for short inputs.
 
+#### Coding preset measurements
+
+The [coding preset](native-iq3-xxs-code.json) and [general preset](native-iq3-xxs.json) ran in ABBA order on an L4 with 8,848 MiB free before launch. The engine started with 4,239 GPU expert slots and all offloaded experts in host RAM. Each process used temperature 1, top-p 0.95 and top-k 20. Decode rates pool tokens after the first over decode time. Latency includes prompt processing.
+
+| Request | General tok/s | Coding tok/s | General latency | Coding latency |
+|---|---:|---:|---:|---:|
+| Python, warm | 105.1 | 116.3 | 2.56 s | 2.33 s |
+| Rust, warm | 108.7 | 118.2 | 2.02 s | 1.87 s |
+| Six coding tasks, mean latency | 88.6 | 101.8 | 2.93 s | 2.58 s |
+| 8K file rename, first read | 83.6 | 91.0 | 9.07 s | 8.63 s |
+| 8K file rename, cached | 90.0 | 110.5 | 5.68 s | 4.62 s |
+| 32K tool chat, first read | 80.6 | 91.8 | 15.46 s | 14.97 s |
+| 32K tool chat, cached | 90.2 | 108.1 | 4.05 s | 3.38 s |
+
+Each process alternated Python and Rust twice with seed 42. The warm pair had no shared prefix. Rust stopped after 209 tokens and Python reached 256. The six tasks used seed 211 for Rust, Python, TypeScript and C++ completions and Go and Python chats. The file edit and tool chat each ran twice with seed 42 and limits of 512 and 768 tokens. Both returned the complete renamed file. The 8K edit starts before the first function, so its timing differs from tests that start inside a function name.
+
+In a separate single pass per preset, the first 130,048-token Rust workspace took 46.62 s with the general preset and 46.76 s with the coding preset. Changing a file at 90% depth took 45.77 s and 6.67 s respectively. Changing another at 50% took 45.88 s and 26.69 s. The coding preset reused 114,688 and 57,344 tokens. All nine workspace answers including serial references returned the three correct values. Across both comparisons and a short prose check, all 64 speculative answers matched serial Q8 on the initial logits and 17,140 generated token IDs.
+
 #### Coding with less free VRAM
 
 Try the following settings when the desktop leaves about 8.6 GiB free before loading IQ3_XXS. The first run uses the default eviction policy and full draft search. The second enables both options for that invocation. Unset both variables or set them to zero to restore the control.
@@ -327,7 +353,7 @@ On an L4 starting with 8,848 MiB free, the engine allocated 4,239 expert slots a
 | Draft limit only | 105.29 | 101.03 | 2,741 |
 | Both | 114.12 | 107.08 | 2,603 |
 
-A separate seed 107 run repeated the entire suite in four processes, with both options enabled in the first and last. Warm decode rose from 93.92 to 103.32 tokens/s. Expert uploads across both passes fell from 109.71 to 91.58 GiB per process. All 162 speculative responses across the coding runs and a short prose check matched serial Q8 verification. Both options remain off by default. Capacity and transfer costs depend on the machine and other GPU workloads.
+A separate seed 107 run repeated the entire suite in four processes, with both options enabled in the first and last. Warm decode rose from 93.92 to 103.32 tokens/s. Expert uploads across both passes fell from 109.71 to 91.58 GiB per process. All 162 speculative responses across the coding runs and a short prose check matched serial Q8 verification. The general preset leaves both options off. Capacity and transfer costs depend on the machine and other GPU workloads.
 
 In a separate single pair with both options, repeated 8K Python editing slowed from 161.63 to 152.32 tokens/s. A repeated 130,944-token chat with 128 generated tokens rose from 75.71 to 77.80 tokens/s. All eight speculative outputs matched the serial reference. Keep the default settings for edits until you measure your own workload.
 
