@@ -834,6 +834,13 @@ __device__ __forceinline__ float dot_quant_row_bytewise(const uint8_t* __restric
     return warp_reduce_sum(sum);
 }
 
+__device__ __forceinline__ float packed_dot4(uint32_t w, float4 x, float acc = 0.0f) {
+    acc = fmaf(float(int8_t(w)), x.x, acc);
+    acc = fmaf(float(int8_t(w >> 8)), x.y, acc);
+    acc = fmaf(float(int8_t(w >> 16)), x.z, acc);
+    return fmaf(float(int8_t(w >> 24)), x.w, acc);
+}
+
 // The dot products of one weight row with NT activation vectors, reading the row once.
 // The lane-0 results are complete. Formats without a multi-vector loop read the row NT times.
 template <Quant Q, int NT>
@@ -1124,22 +1131,16 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             const float dl = d * static_cast<float>(ls - 32);
             const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 8 + 16 * ib + at);
             const uint32_t q = uint32_t(q16[0]) | (uint32_t(q16[1]) << 16);
-            const float wl0 = static_cast<float>(kIQ4NLValues[q & 15u]);
-            const float wh0 = static_cast<float>(kIQ4NLValues[(q >> 4) & 15u]);
-            const float wl1 = static_cast<float>(kIQ4NLValues[(q >> 8) & 15u]);
-            const float wh1 = static_cast<float>(kIQ4NLValues[(q >> 12) & 15u]);
-            const float wl2 = static_cast<float>(kIQ4NLValues[(q >> 16) & 15u]);
-            const float wh2 = static_cast<float>(kIQ4NLValues[(q >> 20) & 15u]);
-            const float wl3 = static_cast<float>(kIQ4NLValues[(q >> 24) & 15u]);
-            const float wh3 = static_cast<float>(kIQ4NLValues[(q >> 28) & 15u]);
+            const uint32_t low = iq_lowbit::pack_iq4nl_4(q);
+            const uint32_t high = iq_lowbit::pack_iq4nl_4(q >> 4);
             const int lo = (b << 8) + (ib << 5) + at;
             const int hi = lo + 16;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 const float4 xl = *reinterpret_cast<const float4*>(xs[t] + lo);
                 const float4 xh = *reinterpret_cast<const float4*>(xs[t] + hi);
-                const float d0 = fmaf(wl3, xl.w, fmaf(wl2, xl.z, fmaf(wl1, xl.y, wl0 * xl.x)));
-                const float d1 = fmaf(wh3, xh.w, fmaf(wh2, xh.z, fmaf(wh1, xh.y, fmaf(wh0, xh.x, d0))));
+                const float d0 = packed_dot4(low, xl, 0.0f);
+                const float d1 = packed_dot4(high, xh, d0);
                 sum[t] = fmaf(dl, d1, sum[t]);
             }
         }
@@ -10622,20 +10623,14 @@ void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
 // M rows through the arithmetic of launch_gemv: the same kernel shape (split-K warps or a warp per row) and the
 // same per-row reduction order, so row m equals launch_gemv on that row alone, with each weight read once.
 #ifndef STRATA_USE_HIP
-__device__ __forceinline__ float verify_dot4(uint32_t w, float4 x) {
-    float a = fmaf(float(int8_t(w)), x.x, 0.0f);
-    a = fmaf(float(int8_t(w >> 8)), x.y, a);
-    a = fmaf(float(int8_t(w >> 16)), x.z, a);
-    return fmaf(float(int8_t(w >> 24)), x.w, a);
-}
-
-// Q4_K and Q6_K use the same lane assignment as dot_quant_rows. Each lane
-// loads two groups of four activations, shared by adjacent output rows.
+// Match the lane assignment and accumulation order of dot_quant_rows.
+// Each lane shares eight FP32 activations across adjacent output rows.
 template <Quant Q, int NT, int NR>
 __global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t row_bytes,
                                      const float* __restrict__ x, float* __restrict__ y, int K, int N) {
-    static_assert(Q == QUANT_Q4_K || Q == QUANT_Q6_K);
+    static_assert(Q == QUANT_Q4_K || Q == QUANT_Q5_K || Q == QUANT_Q6_K || Q == QUANT_IQ4_XS);
     constexpr bool q6 = Q == QUANT_Q6_K;
+    constexpr int block_bytes = q6 ? 210 : Q == QUANT_Q4_K ? 144 : Q == QUANT_Q5_K ? 176 : 136;
     const int row = (blockIdx.x * blockDim.y + threadIdx.y) * NR;
     if (row >= N) return;
     const int lane = threadIdx.x;
@@ -10647,14 +10642,52 @@ __global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t
         float4 low[NT], high[NT];
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const float* base = x + size_t(t) * K + b * 256 + first * 32 + at;
-            low[t] = *reinterpret_cast<const float4*>(base);
-            high[t] = *reinterpret_cast<const float4*>(base + (q6 ? 64 : 32));
+            const float* base = x + size_t(t) * K + b * 256;
+            if constexpr (Q == QUANT_Q5_K) {
+                const float* v = base + lane;
+                low[t] = make_float4(v[0], v[32], v[64], v[96]);
+                high[t] = make_float4(v[128], v[160], v[192], v[224]);
+            } else {
+                const int offset = Q == QUANT_IQ4_XS ? (lane >> 2) * 32 + (lane & 3) * 4 : first * 32 + at;
+                low[t] = *reinterpret_cast<const float4*>(base + offset);
+                high[t] = *reinterpret_cast<const float4*>(base + offset + (q6 ? 64 : Q == QUANT_IQ4_XS ? 16 : 32));
+            }
         }
         #pragma unroll
         for (int r = 0; r < NR; ++r) {
-            const uint8_t* blk = weights + size_t(row + r) * row_bytes + b * (q6 ? 210 : 144);
-            if constexpr (q6) {
+            const uint8_t* blk = weights + size_t(row + r) * row_bytes + b * block_bytes;
+            if constexpr (Q == QUANT_IQ4_XS) {
+                const int group = lane >> 2;
+                const uint32_t scales = iq_lowbit::ld_u16_aligned2(blk + 2);
+                const int ls = ((blk[4 + group / 2] >> (4 * (group & 1))) & 15) |
+                               (((scales >> (2 * group)) & 3) << 4);
+                const float d = load_half_u8(blk) * float(ls - 32);
+                const uint32_t bits = *reinterpret_cast<const uint32_t*>(blk + 8 + lane * 4);
+                const uint32_t lo = iq_lowbit::pack_iq4nl_4(bits);
+                const uint32_t hi = iq_lowbit::pack_iq4nl_4(bits >> 4);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float dot = packed_dot4(hi, high[t], packed_dot4(lo, low[t]));
+                    sum[r][t] = fmaf(d, dot, sum[r][t]);
+                }
+            } else if constexpr (Q == QUANT_Q5_K) {
+                const float d = load_half_u8(blk), dm = load_half_u8(blk + 2);
+                const uint8_t* sc = blk + 4;
+                const uint8_t high_bits = blk[16 + lane];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int scale = j < 4 ? sc[j] & 63 : (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4);
+                    const int minval = j < 4 ? sc[j + 4] & 63 : (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+                    const int nibble = (blk[48 + (j / 2) * 32 + lane] >> (4 * (j & 1))) & 15;
+                    const float weight = fmaf(d * scale, float(nibble | (((high_bits >> j) & 1) << 4)), -dm * minval);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const float4 v = j < 4 ? low[t] : high[t];
+                        const float val = j % 4 == 0 ? v.x : j % 4 == 1 ? v.y : j % 4 == 2 ? v.z : v.w;
+                        sum[r][t] = fmaf(weight, val, sum[r][t]);
+                    }
+                }
+            } else if constexpr (q6) {
                 const int half = lane >> 4, sub = pair & 1;
                 const auto* lo = reinterpret_cast<const uint16_t*>(blk + 64 * half + 32 * sub + at);
                 const auto* hi = reinterpret_cast<const uint16_t*>(blk + 128 + 32 * half + at);
@@ -10666,8 +10699,8 @@ __global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t
                 const float d = load_half_u8(blk + 208);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    const float u = verify_dot4(a, low[t]);
-                    const float v = verify_dot4(c, high[t]);
+                    const float u = packed_dot4(a, low[t]);
+                    const float v = packed_dot4(c, high[t]);
                     sum[r][t] = fmaf(d, fmaf(float(scales[0]), u, float(scales[4]) * v), sum[r][t]);
                 }
             } else {
@@ -10689,8 +10722,8 @@ __global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     const float4 u = low[t], v = high[t];
-                    float acc = fmaf(d * sl, verify_dot4(bits & 0x0f0f0f0fu, u), sum[r][t]);
-                    acc = fmaf(d * sh, verify_dot4((bits >> 4) & 0x0f0f0f0fu, v), acc);
+                    float acc = fmaf(d * sl, packed_dot4(bits & 0x0f0f0f0fu, u), sum[r][t]);
+                    acc = fmaf(d * sh, packed_dot4((bits >> 4) & 0x0f0f0f0fu, v), acc);
                     acc = fmaf(-dm * ml, ((u.x + u.y) + u.z) + u.w, acc);
                     sum[r][t] = fmaf(-dm * mh, ((v.x + v.y) + v.z) + v.w, acc);
                 }
@@ -10711,12 +10744,18 @@ bool launch_verify_k_rows(const TensorView& tv, const float* x, float* y, int M,
     const int K = tv.width, N = tv.rows;
     if (N <= 1024 || N % 4 || K % 256 || (reinterpret_cast<uintptr_t>(x) & 15) ||
         (reinterpret_cast<uintptr_t>(tv.data) & 3) || (tv.row_bytes & 3)) return false;
-    if (tv.type != QUANT_Q6_K && tv.type != QUANT_Q4_K) return false;
+    if (tv.type != QUANT_Q6_K && tv.type != QUANT_Q4_K && tv.type != QUANT_Q5_K && tv.type != QUANT_IQ4_XS) return false;
     with_exact_token_count_2_8(M, [&](auto nt) {
         constexpr int NT = decltype(nt)::value;
         const dim3 threads(32, 4);
         if (tv.type == QUANT_Q4_K) {
             verify_k_rows_kernel<QUANT_Q4_K, NT, 2><<<(N + 7) / 8, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else if (tv.type == QUANT_IQ4_XS) {
+            verify_k_rows_kernel<QUANT_IQ4_XS, NT, 2><<<(N + 7) / 8, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else if (tv.type == QUANT_Q5_K) {
+            verify_k_rows_kernel<QUANT_Q5_K, NT, 2><<<(N + 7) / 8, threads, 0, stream>>>(
                 tv.data, tv.row_bytes, x, y, K, N);
         } else if (N >= 16384 && NT <= 6) {
             verify_k_rows_kernel<QUANT_Q6_K, NT, 1><<<(N + 3) / 4, threads, 0, stream>>>(

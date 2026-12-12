@@ -163,9 +163,11 @@ The default MTP prose run generated a different continuation. The opt-in mode al
 
 #### Reusing FP32 activations during MTP verification
 
-On CUDA SM89, the opt-in verification path now loads aligned groups of four activations for Q4_K and Q6_K projections. Adjacent output rows can share those loads. Each lane accumulates the same products in the same order as in single-token decoding.
+On CUDA SM89, the opt-in verification path shares FP32 activations between adjacent output rows in Q4_K, Q5_K, Q6_K and IQ4_XS projections. IQ4_XS also uses byte permutations to look up four weights at a time in the multi-vector dot product. Each lane accumulates the same products in the same order as in single-token decoding.
 
-In a separate paired test on one L4 with 10,600 MiB free, median greedy decode rose from 90.77 to 97.37 tokens/s for prose (+7.3%) and from 110.15 to 119.15 for code (+8.2%). Both sides used `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`, Q8 KV, five MTP steps and a 131,072-token context limit. The runs alternated baseline, candidate, candidate, baseline. Each process generated 256 tokens for code and prose twice, with prefix reuse and suffix drafting disabled. All 16 requests reproduced their single-token reference IDs.
+A paired test on one L4 with 10,600 MiB free measured the Q4_K and Q6_K changes alone. Median greedy decode rose from 90.77 to 97.37 tokens/s for prose (+7.3%) and from 110.15 to 119.15 for code (+8.2%). Both sides used `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`, Q8 KV, five MTP steps and a 131,072-token context limit. The runs alternated baseline, candidate, candidate, baseline. Each process generated 256 tokens for code and prose twice, with prefix reuse and suffix drafting disabled. All 16 requests reproduced their single-token reference IDs.
+
+A second L4 test compared that Q4_K and Q6_K baseline with the additional Q5_K and IQ4_XS changes. Four processes per build ran in ABBA then BAAB order. Counting only the second request per prompt in each process, median throughput rose from 100.94 to 110.41 tokens/s for prose (+9.38%) and from 123.82 to 133.75 for code (+8.02%). Across both passes, all 32 responses matched the reference token IDs. These figures measure greedy decoding with the optional verification setting enabled. With it disabled, a separate ABBA run showed less than 0.3% change in warm throughput for both prompts.
 
 ## Concurrent requests and prefix slots
 
