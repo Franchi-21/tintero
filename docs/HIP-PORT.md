@@ -52,6 +52,8 @@ On a Ryzen 3 2200G host with 5.7 GiB of usable RAM and a SATA HDD, the preset lo
 
 For faster generation with the original prefill settings, use [the decode preset](inkling2-mini/ik2-mini-gfx1201-decode.json). It reproduced five of six timed baseline continuations exactly. For higher prompt throughput, select [the fast preset](inkling2-mini/ik2-mini-gfx1201-fast.json). It enables WMMA expert projections, tiled dense projections and flash attention. Longer greedy continuations differed from the reference preset in all six timed samples. See [measurements and decisions](RDNA4.md) before choosing a profile.
 
+For longer prompts on the 32 GiB R9700, [the prefill preset](inkling2-mini/ik2-mini-gfx1201-prefill.json) increases Fast's chunk size to 4,096. At 4,096 input tokens it reached 3,141 tokens/s with 1,710 MiB more VRAM in use before graph capture. Greedy continuations differed from Fast on longer prompts. See the [chunk comparison](RDNA4.md#r9700-prefill-chunk-size) for timings and output agreement.
+
 The [RDNA 4 WMMA layout](https://gpuopen.com/learn/using_matrix_core_amd_rdna4/) uses eight consecutive elements per lane. Dense and expert matrix products store the native contiguous rows directly. Attention and single-token kernels permute input rows to preserve their even/odd accumulator order.
 
 ## Build the HIP engine
