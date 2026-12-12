@@ -4139,8 +4139,10 @@ void test_experts_mma(int C, int F, int S) {
 void test_q8_verify_widths() {
     const char* mv = std::getenv("IK2_Q8_TILE_MV");
     const char* fdot = std::getenv("IK2_Q8_FDOT2");
-    if ((mv && !std::atoi(mv)) || (fdot && std::atoi(fdot))) return;
+    if (fdot && std::atoi(fdot)) return;
     constexpr int N = 35, ld = 39, HD = 12, KD = 7;
+    constexpr int output_size = 9 * ld;  // Keep a guard row even at T=8.
+    constexpr int guard = 0xa5;
     std::mt19937 gen(9451);
     for (int K : {2304, 3072}) {
         std::vector<int8_t> weights(N * K);
@@ -4151,8 +4153,9 @@ void test_q8_verify_widths() {
         auto* q = dev(weights);
         auto* d = dev(scales);
         auto* x = dev(inputs);
-        auto* y = dev_n<float>(8 * ld);
+        auto* y = dev_n<float>(output_size);
         for (bool separate : {false, true}) {
+            if (!separate && mv && !std::atoi(mv)) continue;
             auto project = [&](int start, int count) {
                 auto* in = x + start * K;
                 auto* out = y + start * ld;
@@ -4161,16 +4164,21 @@ void test_q8_verify_widths() {
                 else
                     k::q8_tile(q, d, N, K, in, count, out, ld, 0);
             };
-            CU(cudaMemset(y, 0, 8 * ld * sizeof(float)));
+            CU(cudaMemset(y, 0, output_size * sizeof(float)));
             for (int t = 0; t < 8; ++t) project(t, 1);
             const auto reference = host(y, 8 * ld);
+            std::vector<float> expected(output_size);
             for (int T = 2; T <= 8; ++T) {
-                CU(cudaMemset(y, 0, 8 * ld * sizeof(float)));
+                // Only the N active values per token may overwrite the guard bytes.
+                std::memset(expected.data(), guard, output_size * sizeof(float));
+                for (int t = 0; t < T; ++t)
+                    std::copy_n(reference.data() + t * ld, N, expected.data() + t * ld);
+                CU(cudaMemset(y, guard, output_size * sizeof(float)));
                 project(0, T);
-                const auto actual = host(y, T * ld);
+                const auto actual = host(y, output_size);
                 char label[96];
                 std::snprintf(label, sizeof label, "Q8 verify vs single (K=%d T=%d separate=%d)", K, T, separate);
-                expect_true(label, !std::memcmp(actual.data(), reference.data(), T * ld * sizeof(float)));
+                expect_true(label, !std::memcmp(actual.data(), expected.data(), output_size * sizeof(float)));
             }
         }
         release({q, d, x, y});
