@@ -13311,6 +13311,7 @@ struct GpuModel::Impl {
 
     // Batched decode of independent sequences: products of M rows through the single-token kernels' arithmetic
     // (each row bit-identical to its own M = 1 product), reading each weight once for all rows.
+    const bool verify_decode_math = env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
     bool exact_rows = false;
 
     void run_mixer_read(const GpuMixer& mx, int M) {
@@ -13821,7 +13822,7 @@ struct GpuModel::Impl {
                                          (L.ssm_out.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q6_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)) ||
                                          (L.ssm_out.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)))));
-            const bool fuse_ssm_out_q8 = dense_opt_qfuse(is_sm89()) && tensor_cores && cc_major >= 8 &&
+            const bool fuse_ssm_out_q8 = !exact_rows && dense_opt_qfuse(is_sm89()) && tensor_cores && cc_major >= 8 &&
                                          M >= 2 && M <= kGemvMaxTokens && ssm_dim == 128 && ssm_out_dp4a;
             if (fuse_ssm_out_q8) {
                 const int s_blks = M * (L.ssm_out.width >> 5);
@@ -14100,7 +14101,7 @@ struct GpuModel::Impl {
         }
 
         if (use_splitkv) {
-            const int n_splits = (M >= 2 && M <= kGemvMaxTokens)
+            const int n_splits = exact_rows ? kAttnSplitKVMax : (M >= 2 && M <= kGemvMaxTokens)
                 ? std::clamp(96 / (2 * attn_kv_heads), 1, kAttnSplitKVMax)
                 : std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
             const size_t slots = rows * size_t(n_splits);
@@ -14117,7 +14118,7 @@ struct GpuModel::Impl {
                     sel_buf.as<int>(), vis_buf.as<int>(), usesel_buf.as<int>(),
                     partm_buf.as<float>(), partl_buf.as<float>(), parto_buf.as<float>(),
                     attn_heads, attn_kv_heads, selected_stride, n_splits);
-                const bool fuse_attn_o_q8 = dense_opt_qfuse(is_sm89()) && attn_in_q8_out != nullptr &&
+                const bool fuse_attn_o_q8 = !exact_rows && dense_opt_qfuse(is_sm89()) && attn_in_q8_out != nullptr &&
                                             tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens &&
                                             L.attn_o.on_gpu && L.attn_o.type == QUANT_Q8_0 &&
                                             (L.attn_o.width == attn_heads * 256) && (L.attn_o.width % 256 == 0);
@@ -14325,7 +14326,7 @@ struct GpuModel::Impl {
     }
 
     void run_attention(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
-        const bool use_qsa_stream = dense_opt_qsa_stream(is_sm89()) && qsa_stream != nullptr &&
+        const bool use_qsa_stream = !exact_rows && dense_opt_qsa_stream(is_sm89()) && qsa_stream != nullptr &&
                                     M >= 2 && M <= kGemvMaxTokens && L.pool_size > 0 &&
                                     attention_mma_fits(L) && attention_splitkv_fits() &&
                                     L.idx_k_proj.on_gpu && L.idx_q_proj.on_gpu &&
@@ -14511,7 +14512,7 @@ struct GpuModel::Impl {
                 dense_linear(tv, x, y, M);
             }
         };
-        const bool fuse_router_shexp = !batch_decode && !batch_verify && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kGemvMaxTokens &&
+        const bool fuse_router_shexp = !batch_decode && !batch_verify && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kGemvMaxTokens &&
                                        L.gate_inp.on_gpu && L.gate_inp_shexp.on_gpu &&
                                        L.gate_inp.type == L.gate_inp_shexp.type &&
                                        L.gate_inp.width == L.gate_inp_shexp.width &&
@@ -14595,7 +14596,7 @@ struct GpuModel::Impl {
         if (!fuse_router_shexp) {
             project(L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>());
         }
-        if ((M == 1 || batch_decode) && !L.gate_shexp.lora && !L.up_shexp.lora &&
+        if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
             L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
             const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
             dispatch_quant(L.gate_shexp.type, [&](auto tag) {
@@ -14612,7 +14613,7 @@ struct GpuModel::Impl {
                             d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim, M);
                 });
             });
-        } else if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
                    !L.gate_shexp.lora && !L.up_shexp.lora &&
                    L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
                    L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
@@ -14644,7 +14645,7 @@ struct GpuModel::Impl {
             const int n_sh = M * sh_ff_dim;
             swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
         }
-        if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
             !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
             for (int off = 0; off < M; off += kGemvMaxTokens) {
@@ -14671,11 +14672,12 @@ struct GpuModel::Impl {
         // Gate/up read RMSNorm'd hidden (well-conditioned for Q8_1 __dp4a, already quantized for Q8_0 shexp).
         // Down stays in exact FP32 to avoid quantizing outlier-heavy post-SwiGLU activations.
         // Single-row resident decode uses the unquantized hidden vector.
-        const bool iq_dp4a_gate_up = !batch_decode && M >= 2 && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+        const bool allow_moe_q8 = !exact_rows && !env_flag("TINTERO_QWEN4_MOE_FP16");
+        const bool iq_dp4a_gate_up = !batch_decode && M >= 2 && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                      (width % 256 == 0) && gate_tv.type == up_tv.type &&
                                      (iq_lowbit::is_type(gate_tv.type) ||
                                       (is_iq_dp4a_type(gate_tv.type) && dense_k_q8_enabled(width)));
-        const bool q4k_dp4a_gate_up = !batch_decode && (M >= 2) && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+        const bool q4k_dp4a_gate_up = !batch_decode && (M >= 2) && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                       (L.down_exps.type == QUANT_Q4_K || dense_k_q8_enabled(width));
 
@@ -14721,10 +14723,10 @@ struct GpuModel::Impl {
                     });
                 }
                 const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
                                         is_iq_dp4a_type(L.down_exps.type);
                 const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
                                          L.down_exps.type == QUANT_Q4_K;
                 if (down_iq_q8 || down_q4k_q8) {
                     const int m_blks = slots * (ff_dim >> 5);
@@ -14808,10 +14810,10 @@ struct GpuModel::Impl {
                     });
                 }
                 const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
                                         is_iq_dp4a_type(L.down_exps.type);
                 const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
                                          L.down_exps.type == QUANT_Q4_K;
                 if (down_iq_q8 || down_q4k_q8) {
                     const int m_blks = (k_used * M) * (ff_dim >> 5);
@@ -14907,13 +14909,13 @@ struct GpuModel::Impl {
 
         if (use_slab) {
             const int slots = k_used * M;
-            const bool q4k_dp4a_gu = !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+            const bool q4k_dp4a_gu = !batch_decode && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                      (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K;
             const bool down_iq_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                      !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                      allow_moe_q8 && (ff_dim % 256 == 0) &&
                                       is_iq_dp4a_type(L.down_exps.type);
             const bool down_q4k_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                       !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                       allow_moe_q8 && (ff_dim % 256 == 0) &&
                                        L.down_exps.type == QUANT_Q4_K;
             if (iq_dp4a_gate_up || q4k_dp4a_gu) ensure_hidden_q8(M);
 
@@ -15106,7 +15108,7 @@ struct GpuModel::Impl {
             if (!graph_mode) slot_buf.alloc(pairs * width * sizeof(float));
 
             const int max_active = std::min(n_experts, M * k_used);
-            const bool use_q4k_dp4a = !batch_decode && !batch_verify && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+            const bool use_q4k_dp4a = !batch_decode && !batch_verify && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                       L.down_exps.type == QUANT_Q4_K &&
                                       (width % 256 == 0) && (ff_dim % 256 == 0);
@@ -19589,6 +19591,14 @@ struct GpuModel::Impl {
         }
         enter_decode_mode();
         ensure_kv_capacity(pos + count);
+        // Match single-token projections and attention reductions across graph and eager verification.
+        // Drafting and prompt processing keep their normal arithmetic.
+        struct RestoreRows {
+            bool& flag;
+            bool previous;
+            ~RestoreRows() { flag = previous; }
+        } restore_rows{exact_rows, exact_rows};
+        exact_rows = verify_decode_math && has_mtp && count <= kGemvMaxTokens;
         verifying = true;
         verify_from_batch = false;
         verify_start = pos;

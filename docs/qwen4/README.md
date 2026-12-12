@@ -150,6 +150,17 @@ The benchmark starts a fresh process for the reference with MTP disabled and for
 
 On an L4 with 10,600 MiB free, both draft lengths reproduced all 256 reference IDs on a code continuation. On a prose continuation they agreed with each other but diverged from the reference at token 13 in both repetitions. Agreement between draft lengths alone does not establish parity with single-token decoding.
 
+For a closer comparison, set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` on the same command. This opt-in mode uses the single-token projection arithmetic and split-KV reduction order during single-request MTP verification. It keeps expert grouping and CUDA graph replay. It does not change the preset.
+
+On the same two short prompts, five-step MTP with this option matched all 256 IDs twice per prompt. For the first 64 steps of the prose example, a separate run with full logits instead of the top-20 shortlist matched all 248,320 logits per step bit for bit. Mean greedy decode rates in tokens/s over two runs on the L4 were
+
+| Prompt | Single token | MTP, default | MTP, decode arithmetic |
+|---|---:|---:|---:|
+| Prose | 56.4 | 121.9 | 91.3 |
+| Code | 54.9 | 134.3 | 108.0 |
+
+The default MTP prose run generated a different continuation. The opt-in mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
+
 ## Concurrent requests and prefix slots
 
 Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
@@ -228,6 +239,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_CACHE_GRAPH` | Run decode and MTP verify steps as CUDA graphs while the expert cache is in use (default 1; 0 disables). A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). |
 | `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
 | `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
+| `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Set to 1 to use single-token arithmetic for dense projections, routed experts and split-KV attention during single-request MTP verification. Slower, useful for greedy parity checks. Default 0. Leaves prefill, the draft head, DFlash2 and batched verification unchanged. |
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
 | `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |

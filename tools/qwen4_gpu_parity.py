@@ -1000,6 +1000,27 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
                           cold, warm)
 
 
+def test_mtp_decode_math(engine, model, tmp, draft):
+    """Compare cached greedy MTP directly with GPU single-token decoding."""
+    prompts = [[1, 5, 17, 42, 99, 3], [(i * 7 + 3) % 120 for i in range(40)]]
+    lines = ["GEN 32 temperature=0 " + ",".join(map(str, prompt)) for prompt in prompts]
+    env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_MTP": "0"}
+    _, reference = serve_requests(engine, model, lines, tmp, env)
+    env.update(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1",
+               TINTERO_QWEN4_MTP_STEPS="5", TINTERO_QWEN4_MTP_MIN_P="0")
+    _, verified = serve_requests(engine, model, lines, tmp, env, draft)
+    eos = 127
+    ok = len(reference) == len(verified) == len(lines) and all(
+        not a["error"] and not b["error"] and a["ids"] == b["ids"]
+        and (len(a["ids"]) == 32 or a["ids"][-1:] == [eos])
+        and not a["drafted"] and b["drafted"] > 0
+        for a, b in zip(reference, verified)
+    )
+    print(f"[{'PASS' if ok else 'FAIL'}] low-bit MTP with single-token arithmetic")
+    return ok
+
+
 def test_mtp_window(engine, model, tmp, chunk, draft):
     """With the experts in the cache, the prompt is read a layer at a time over a window of
     chunks and the MTP block reads the window last. Logits, tokens and every MTP proposal must
@@ -1559,6 +1580,8 @@ def main():
         lowbit_dir = tmp / "lowbit_quants"
         lowbit_dir.mkdir()
         lowbit_model, _, lowbit_draft = build_mini_qwen4(lowbit_dir, low_bit=True)
+        if not test_mtp_decode_math(engine, lowbit_model, tmp, lowbit_draft):
+            all_ok = False
         extra_refs = {}
         for qname, qmodel, qprompt, qgen, qdraft in (
                 ("extra quants dense", extra_model, [1, 5, 17, 42, 99, 3], 12, None),
