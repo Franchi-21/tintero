@@ -20087,15 +20087,22 @@ struct GpuModel::Impl {
     // `prefill_chunk` so every layer's routed experts are uploaded to VRAM once per W tokens
     // instead of once per `prefill_chunk` tokens, while keeping scratch memory and arithmetic
     // shapes identical to `run_chunk`. The MTP block reads the window last, in the same subchunks.
-    Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1, CandidateRows* compact = nullptr) {
+    Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1,
+                   CandidateRows* compact = nullptr, int following = 0) {
         PleReadAhead ahead;
         PleReadAhead* reader = nullptr;
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
             ahead.end = W;
             ahead.chunk = prefill_chunk;
+            if (following > 0 && env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW"))
+                ahead.following = std::min(W, following);
             ahead.read = [this, tokens](int begin, int end) {
-                const auto ids = ple_prefetch.rows(tokens, begin, end);
-                read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
+                while (begin < end) {
+                    const int next = begin + std::min(prefill_chunk, end - begin);
+                    const auto ids = ple_prefetch.rows(tokens, begin, next);
+                    read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
+                    begin = next;
+                }
             };
             ahead.start_next();
             reader = &ahead;
@@ -20348,7 +20355,8 @@ struct GpuModel::Impl {
         for (int off = 0; off < total; off += step_w) {
             const int w = std::min(step_w, total - off);
             const bool is_last = (off + w == total);
-            out = run_window(tokens.data() + off, w, need_logits && is_last);
+            out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr,
+                             std::min(step_w, total - off - w));
         }
         return out;
     }
@@ -20404,7 +20412,7 @@ Vec GpuModel::step(int token, bool logits, CandidateRows* compact) {
     }
     return impl_->run_chunk(&token, 1, logits, compact);
 }
-Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at, CandidateRows* compact) {
+Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at, CandidateRows* compact, int following) {
     if (count <= 0) return {};
     if (count == 1 && logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
         return impl_->step_decode(tokens[0], compact);
@@ -20419,7 +20427,8 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
             if (checkpoint_at == off && off > 0) impl_->save_prefix(PrefixPoint::ChunkBoundary);
             else if (checkpoint_at > off && checkpoint_at < off + w) local_ckpt = checkpoint_at - off;
         }
-        out = impl_->run_window(tokens + off, w, logits && is_last, local_ckpt, is_last ? compact : nullptr);
+        out = impl_->run_window(tokens + off, w, logits && is_last, local_ckpt, is_last ? compact : nullptr,
+                                is_last ? following : std::min(step_w, count - off - w));
     }
     return out;
 }

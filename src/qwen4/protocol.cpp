@@ -513,7 +513,8 @@ struct Session {
                 const int ckpt_at = (cache && boundary > off && boundary < off + n)
                     ? static_cast<int>(boundary - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
-                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates);
+                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates,
+                                                  static_cast<int>(std::min(step_w, total - off - n)));
                 read = off + n;
                 if (stream) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());

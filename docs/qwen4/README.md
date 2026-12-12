@@ -109,6 +109,12 @@ A separate ABBA run used prefix caching, temperature 1, top-k 20, top-p 0.95 and
 
 Short prompts can produce different continuations after the parity fixes. With a 14-token prose prompt, the previous cached and fully resident builds diverged at generated token 14. With the fixes, the initial logits matched bit for bit and all 256 greedy tokens agreed between the two memory configurations.
 
+### Overlapping PLE reads across prompt windows
+
+For long prompts on slow storage, try `TINTERO_QWEN4_PLE_READ_AHEAD=1` with `TINTERO_QWEN4_PLE_NEXT_WINDOW=1`. Once the current window has gathered its per-layer embeddings, a host worker reads the next window's rows into the existing cache while the GPU runs the remaining layers. The worker finishes before the engine advances to the next window. The GPU still computes the authoritative row indices.
+
+On an L4 with 10,600 MiB free, four synthetic 32,768-token prompts used 8,192-token windows and 1,024-token chunks. Each prompt replaced 512 tokens in each of the last three windows with new random IDs, causing about 98 MiB of reads on first use. With two distinct prompts per setting in BAAB order, median prefill fell from 20.76 to 12.74 seconds. Repeating each prompt with the opposite setting took about 11.78 seconds in both modes. Prompt logits and 32 generated IDs matched within every pair. The gain depends on storage latency and prompt contents. There is no overlap across windows for a single 8,192-token window.
+
 ### Repeated edits to a shared document
 
 For multiple questions or edits that change a long suffix, start the IQ3_XXS preset with
@@ -285,8 +291,10 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | Environment variable | Effect |
 |---|---|
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
-| `TINTERO_QWEN4_PLE_ROW_CACHE` | Set to 1 to cache packed rows of file-backed per-layer embeddings in host RAM during prefill and decode. The cache holds up to 9 MiB of row data plus an index. Default 0. |
-| `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0. Both options apply only when the engine reads this table from a file. |
+| `TINTERO_QWEN4_PLE_ROW_CACHE` | Set to 1 to cache packed rows of file-backed per-layer embeddings in host RAM during prefill and decode. Default 0. |
+| `TINTERO_QWEN4_PLE_ROW_CACHE_MIB` | Row data budget in MiB, default 32. The cache holds at most 131,072 rows and allocates its index separately. |
+| `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0. |
+| `TINTERO_QWEN4_PLE_NEXT_WINDOW` | With file-backed PLE and read-ahead enabled, set to 1 to fetch up to one more prompt window after the last PLE gather in the current window. Default 0. This can hide random reads on slow storage. It adds cache work and can delay cancellation until the read finishes. A prompt that fits in one window has no following window to fetch. |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
 | `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Positive upper limit in MiB for the VRAM expert cache (unset for automatic sizing), including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |

@@ -77,7 +77,9 @@ public:
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
     Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
-    Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1, CandidateRows* top20 = nullptr);
+    // following counts additional contiguous prompt tokens available for advisory PLE reads.
+    Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
+                      CandidateRows* top20 = nullptr, int following = 0);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
 
     // Drafting with the MTP head or DFlash2 drafter, when the weights include one.
