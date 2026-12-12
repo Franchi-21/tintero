@@ -1077,10 +1077,15 @@ def test_spread_windows(engine, model, tmp, draft):
     steps.append(("repeat", prompt.copy(), len(prompt)))
     steps.append(("truncate at checkpoint", prompt[:14 * c], 7 * c))
     steps.append(("extend", prompt, 14 * c))
+    steps.append(("shorten from window", prompt[:8 * c], 7 * c))
+    steps.append(("unrelated short", [1, 5, 17], 0))
+    steps.append(("repeat short", [1, 5, 17], 3))
+    steps.append(("regrow", prompt, 0))
     lines = [request_line(ids) for _, ids, _ in steps]
     env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW="0",
                TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="3",
-               TINTERO_QWEN4_PREFIX_SPREAD="1")
+               TINTERO_QWEN4_PREFIX_SPREAD="1", TINTERO_QWEN4_ELASTIC="1",
+               TINTERO_QWEN4_PREFIX_TRIM="1")
     _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
     _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
     return compare_prefix("spread windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)

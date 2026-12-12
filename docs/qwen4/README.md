@@ -133,6 +133,12 @@ On an L4 with 10,600 MiB free, the default checkpoint for an 8,192-token prompt 
 
 In a separate 131,040-token retrieval check, editing token 128,001 took 52.47 s of prefill. Returning to the original document reused 128,000 tokens and took 1.71 s. The model recovered all three phrases at 10%, 50% and 90% depth. The restored request matched all 248,320 initial logits byte for byte and all 21 generated IDs of the original request.
 
+### Switching from a long prompt to short requests
+
+With prefix caching enabled, set `TINTERO_QWEN4_PREFIX_TRIM=1` to return unused KV memory to the expert cache after replacing a long prompt. The engine first restores any shared prefix. It then discards obsolete checkpoint positions and keeps enough KV capacity for the new prompt and its generation limit, subject to the KV floor. An exact repeat keeps the original checkpoints. Unset the variable to disable trimming.
+
+On an L4 with 8,848 MiB free before launch, each process read a 130,048-token Rust workspace and then alternated four Python and Rust pairs. Across two runs per setting in ABBA order, pooled short-request decode rose from 90.7 to 115.9 tokens/s. Mean request time fell from 2.71 to 2.14 s. The first short prompt took 50 ms longer to prepare but finished 838 ms sooner. All 7,672 speculative tokens matched serial Q8. This measures recovery after a long prompt with IQ3_XXS, MTP5, sampled eviction and a 98,304-row draft vocabulary. It does not predict speedups for sessions that only use short prompts.
+
 ### First edits inside a long prompt
 
 Set `TINTERO_QWEN4_PREFIX_WINDOWS=4` with prefix caching to save the four most recent prefill window boundaries in host RAM. An edit can resume at the latest retained boundary whose tokens still match. The engine keeps only the state needed to continue reading, including recurrent layers and MTP. It reuses the live KV rows on the GPU. An exact repeat still uses the saved prompt logits.
@@ -523,7 +529,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
 | `TINTERO_QWEN4_PLE_DIRECT` | Set to `1` to request direct reads of the mapped GGUF shard (default `0`). The startup log reports the selected reader. |
-| `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
+| `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 640 MiB). |
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
 | `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1` and `TINTERO_QWEN4_KV_Q4=1` also work. |
 | `TINTERO_QWEN4_HIT_OVERLAP` | Overlap VRAM-resident decode expert compute with PCIe miss uploads (default 1; 0 disables). Bit-exact. |
@@ -539,6 +545,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
+| `TINTERO_QWEN4_PREFIX_TRIM=1` | When replacing a cached prompt, release elastic KV pages beyond the new prompt and generation budget so the expert cache can grow. Single request only, without live LoRA. Default off. |
 | `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, keep the last two and distribute the rest across the shared prompt. Default off. |
 | `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Keep the latest N prefill window states in RAM for edits to a cached text prompt. Single request only, without live LoRA or DFlash2. Range 0–16, default 0. |
 | `TINTERO_QWEN4_PREFIX_FORK=1` | With prefix caching enabled, save the last complete chunk shared by two prompts when their endings differ. Use this for repeated edits or questions about the same document. The first edit may still require a full read. Appending to an edited prompt can replay more of the tail. Default off. |
