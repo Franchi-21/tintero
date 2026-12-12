@@ -171,6 +171,7 @@ for line in sys.stdin:
         coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
         extra = {
             "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
+            "TINTERO_QWEN4_RECENT_VICTIMS": "1",
             "TINTERO_QWEN4_DRAFT_VOCAB": "98304",
             "TINTERO_QWEN4_SUFFIX_EDIT": "1",
             "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
