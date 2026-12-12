@@ -1699,7 +1699,7 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
                 acc[t] += scale * (dot_u32_f4(lo, xl) + dot_u32_f4(hi, xh));
             }
         }
-#ifdef STRATA_USE_HIP
+#if defined(__gfx1200__) || defined(__gfx1201__)
         // Match row_dot_pair's cancellation guard for gate/up projections.
         // Grouped inputs are contiguous, unlike the padded single-token tile.
         if constexpr (std::is_same_v<X, float>) {

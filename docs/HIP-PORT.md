@@ -48,9 +48,11 @@ python3 serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini-gf
   --host 127.0.0.1 --port 18085
 ```
 
-On a Ryzen 3 2200G host with 5.7 GiB of usable RAM and a SATA HDD, the preset loaded the stock IQ4_NL GGUF in 211 seconds. All 3,072 experts stayed on the R9700, with 14,416 MiB of VRAM free before graph capture. The native engine returned `152717,13` for the greedy smoke prompt both before and after a 512-token request. These checks cover a single stream and short prompts. Full-context stability and tuned throughput remain untested.
+On a Ryzen 3 2200G host with 5.7 GiB of usable RAM and a SATA HDD, the preset loaded the stock IQ4_NL GGUF in 211 seconds. All 3,072 experts stayed on the R9700, with 14,416 MiB of VRAM free before graph capture. The native engine returned `152717,13` for the greedy smoke prompt both before and after a 512-token request. These checks cover a single stream and short prompts. Full-context stability remains untested.
 
-For performance tests, enable `IK2_PREFILL_WMMA`, `IK2_DENSE_WMMA` and `IK2_FLASH` one at a time in a copy of the preset. Compare greedy output and timing with the initial run. The [RDNA 4 WMMA layout](https://gpuopen.com/learn/using_matrix_core_amd_rdna4/) uses eight consecutive elements per lane. The HIP adapter permutes input rows to preserve the even/odd accumulator order used by the existing kernels.
+For faster generation with the original prefill settings, use [the decode preset](inkling2-mini/ik2-mini-gfx1201-decode.json). It reproduced five of six timed baseline continuations exactly. For higher prompt throughput, select [the fast preset](inkling2-mini/ik2-mini-gfx1201-fast.json). It enables WMMA expert projections, tiled dense projections and flash attention. Longer greedy continuations differed from the reference preset in all six timed samples. See [measurements and decisions](RDNA4.md) before choosing a profile.
+
+The [RDNA 4 WMMA layout](https://gpuopen.com/learn/using_matrix_core_amd_rdna4/) uses eight consecutive elements per lane. Dense and expert matrix products store the native contiguous rows directly. Attention and single-token kernels permute input rows to preserve their even/odd accumulator order.
 
 ## Build the HIP engine
 

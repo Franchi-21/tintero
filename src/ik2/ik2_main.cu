@@ -1540,7 +1540,7 @@ int main(int argc, char** argv) {
     }
     if (serve && !draft_path.empty() && getenv("IK2_BLOCK") && !atoi(getenv("IK2_BLOCK")))
         die("--serve with --draft requires block verification");
-    if (n_gpu != 1) die("HIP supports one RDNA 3 or 3.5 device");
+    if (n_gpu != 1) die("HIP supports one Wave32 RDNA device");
     g_flash = getenv("IK2_FLASH") && std::atoi(getenv("IK2_FLASH"));
     cudaDeviceProp hip_props{};
     CU(cudaGetDeviceProperties(&hip_props, 0));
@@ -3033,7 +3033,9 @@ int main(int argc, char** argv) {
             const char* fast_load = getenv("IK2_FAST_LOAD");
 #ifdef STRATA_USE_HIP
             // Opt in on low-RAM hosts to avoid DMA directly from file-backed pages.
-            const bool stage_mmap = fast_load && atoi(fast_load) != 0;
+            const std::string arch(hip_props.gcnArchName);
+            const bool stage_mmap = fast_load && atoi(fast_load) != 0 &&
+                                    (arch.starts_with("gfx1200") || arch.starts_with("gfx1201"));
 #else
             const bool stage_mmap = !fast_load || atoi(fast_load) != 0;
 #endif
@@ -3045,7 +3047,7 @@ int main(int argc, char** argv) {
                     use_fast_load = true;
                 } else {
                     (void)cudaGetLastError();
-                    if (stage[0]) cudaFreeHost(stage[0]);
+                    if (stage[0]) (void)cudaFreeHost(stage[0]);
                     stage[0] = stage[1] = nullptr;
                 }
             }
