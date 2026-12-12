@@ -136,6 +136,20 @@ For a separate warm-cache check, each process alternated six requests per prompt
 
 A second 131,040-token prompt interleaved source code with three two-word phrases at 10%, 50% and 90% depth. Both c78cdb32 and 04da6bbc recovered all three associations twice. All four runs agreed on the first-token logits byte for byte and on the 32 generated IDs. In launch order, prefill took 112.7 s (candidate), 54.1 s and 56.2 s (baseline), and 52.4 s (candidate). The first run was much slower, so these timings do not establish a long-context speedup. This single retrieval prompt covers only one aspect of long-context quality.
 
+### Comparing MTP with greedy single-token decoding
+
+Use one file of comma-separated token IDs per prompt. For example, to test the embedded MTP head at two draft lengths, run
+
+```sh
+TINTERO_QWEN4_KV_Q8=1 python3 tools/qwen4_mtp_bench.py ./build/tintero \
+  models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  code.ids prose.ids --steps 4 5 --min-p 0.55 --repeat 2 > sweep.jsonl
+```
+
+The benchmark starts a fresh process for the reference with MTP disabled and for each combination of draft length and threshold. It disables prefix reuse, suffix drafting and saved expert profiles. Each JSON line records one request, including the first after loading. Decode throughput excludes the first token. `accepted_per_ms` counts accepted drafts per millisecond of total decode time. A non-null `first_mismatch` gives the first differing token position, starting at 1, relative to the first reference run for that prompt. The sweep finishes all configurations and exits with status 1 on any mismatch.
+
+On an L4 with 10,600 MiB free, both draft lengths reproduced all 256 reference IDs on a code continuation. On a prose continuation they agreed with each other but diverged from the reference at token 13 in both repetitions. Agreement between draft lengths alone does not establish parity with single-token decoding.
+
 ## Concurrent requests and prefix slots
 
 Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
