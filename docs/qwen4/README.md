@@ -161,6 +161,12 @@ On the same two short prompts, five-step MTP with this option matched all 256 ID
 
 The default MTP prose run generated a different continuation. The opt-in mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
 
+#### Reusing FP32 activations during MTP verification
+
+On CUDA SM89, the opt-in verification path now loads aligned groups of four activations for Q4_K and Q6_K projections. Adjacent output rows can share those loads. Each lane accumulates the same products in the same order as in single-token decoding.
+
+In a separate paired test on one L4 with 10,600 MiB free, median greedy decode rose from 90.77 to 97.37 tokens/s for prose (+7.3%) and from 110.15 to 119.15 for code (+8.2%). Both sides used `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`, Q8 KV, five MTP steps and a 131,072-token context limit. The runs alternated baseline, candidate, candidate, baseline. Each process generated 256 tokens for code and prose twice, with prefix reuse and suffix drafting disabled. All 16 requests reproduced their single-token reference IDs.
+
 ## Concurrent requests and prefix slots
 
 Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.

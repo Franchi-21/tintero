@@ -10621,6 +10621,115 @@ void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
 
 // M rows through the arithmetic of launch_gemv: the same kernel shape (split-K warps or a warp per row) and the
 // same per-row reduction order, so row m equals launch_gemv on that row alone, with each weight read once.
+#ifndef STRATA_USE_HIP
+__device__ __forceinline__ float verify_dot4(uint32_t w, float4 x) {
+    float a = fmaf(float(int8_t(w)), x.x, 0.0f);
+    a = fmaf(float(int8_t(w >> 8)), x.y, a);
+    a = fmaf(float(int8_t(w >> 16)), x.z, a);
+    return fmaf(float(int8_t(w >> 24)), x.w, a);
+}
+
+// Q4_K and Q6_K use the same lane assignment as dot_quant_rows. Each lane
+// loads two groups of four activations, shared by adjacent output rows.
+template <Quant Q, int NT, int NR>
+__global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t row_bytes,
+                                     const float* __restrict__ x, float* __restrict__ y, int K, int N) {
+    static_assert(Q == QUANT_Q4_K || Q == QUANT_Q6_K);
+    constexpr bool q6 = Q == QUANT_Q6_K;
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * NR;
+    if (row >= N) return;
+    const int lane = threadIdx.x;
+    const int pair = lane >> 3;
+    const int first = q6 ? 4 * (pair >> 1) + (pair & 1) : 2 * pair;
+    const int at = (lane & 7) * 4;
+    float sum[NR][NT] = {};
+    for (int b = 0; b < K / 256; ++b) {
+        float4 low[NT], high[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float* base = x + size_t(t) * K + b * 256 + first * 32 + at;
+            low[t] = *reinterpret_cast<const float4*>(base);
+            high[t] = *reinterpret_cast<const float4*>(base + (q6 ? 64 : 32));
+        }
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint8_t* blk = weights + size_t(row + r) * row_bytes + b * (q6 ? 210 : 144);
+            if constexpr (q6) {
+                const int half = lane >> 4, sub = pair & 1;
+                const auto* lo = reinterpret_cast<const uint16_t*>(blk + 64 * half + 32 * sub + at);
+                const auto* hi = reinterpret_cast<const uint16_t*>(blk + 128 + 32 * half + at);
+                const uint32_t bits = lo[0] | (uint32_t(lo[1]) << 16);
+                const uint32_t tops = (hi[0] | (uint32_t(hi[1]) << 16)) >> (sub * 2);
+                const uint32_t a = __vsub4((bits & 0x0f0f0f0fu) | ((tops & 0x03030303u) << 4), 0x20202020u);
+                const uint32_t c = __vsub4(((bits >> 4) & 0x0f0f0f0fu) | (tops & 0x30303030u), 0x20202020u);
+                const auto* scales = reinterpret_cast<const int8_t*>(blk + 192) + 2 * first + (at >> 4);
+                const float d = load_half_u8(blk + 208);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float u = verify_dot4(a, low[t]);
+                    const float v = verify_dot4(c, high[t]);
+                    sum[r][t] = fmaf(d, fmaf(float(scales[0]), u, float(scales[4]) * v), sum[r][t]);
+                }
+            } else {
+                const uint32_t bits = *reinterpret_cast<const uint32_t*>(blk + 16 + 4 * lane);
+                const uint8_t* sc = blk + 4;
+                int sl, ml, sh, mh;
+                if (pair < 2) {
+                    sl = sc[first] & 63;
+                    ml = sc[first + 4] & 63;
+                    sh = sc[first + 1] & 63;
+                    mh = sc[first + 5] & 63;
+                } else {
+                    sl = (sc[first + 4] & 15) | ((sc[first - 4] >> 6) << 4);
+                    ml = (sc[first + 4] >> 4) | ((sc[first] >> 6) << 4);
+                    sh = (sc[first + 5] & 15) | ((sc[first - 3] >> 6) << 4);
+                    mh = (sc[first + 5] >> 4) | ((sc[first + 1] >> 6) << 4);
+                }
+                const float d = load_half_u8(blk), dm = load_half_u8(blk + 2);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float4 u = low[t], v = high[t];
+                    float acc = fmaf(d * sl, verify_dot4(bits & 0x0f0f0f0fu, u), sum[r][t]);
+                    acc = fmaf(d * sh, verify_dot4((bits >> 4) & 0x0f0f0f0fu, v), acc);
+                    acc = fmaf(-dm * ml, ((u.x + u.y) + u.z) + u.w, acc);
+                    sum[r][t] = fmaf(-dm * mh, ((v.x + v.y) + v.z) + v.w, acc);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float value = warp_reduce_sum(sum[r][t]);
+            if (lane == 0) y[size_t(t) * N + row + r] = value;
+        }
+    }
+}
+
+bool launch_verify_k_rows(const TensorView& tv, const float* x, float* y, int M, cudaStream_t stream) {
+    const int K = tv.width, N = tv.rows;
+    if (N <= 1024 || N % 4 || K % 256 || (reinterpret_cast<uintptr_t>(x) & 15) ||
+        (reinterpret_cast<uintptr_t>(tv.data) & 3) || (tv.row_bytes & 3)) return false;
+    if (tv.type != QUANT_Q6_K && tv.type != QUANT_Q4_K) return false;
+    with_exact_token_count_2_8(M, [&](auto nt) {
+        constexpr int NT = decltype(nt)::value;
+        const dim3 threads(32, 4);
+        if (tv.type == QUANT_Q4_K) {
+            verify_k_rows_kernel<QUANT_Q4_K, NT, 2><<<(N + 7) / 8, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else if (N >= 16384 && NT <= 6) {
+            verify_k_rows_kernel<QUANT_Q6_K, NT, 1><<<(N + 3) / 4, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else {
+            verify_k_rows_kernel<QUANT_Q6_K, NT, 4><<<(N + 15) / 16, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        }
+    });
+    return true;
+}
+#endif
+
 void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, int M, cudaStream_t s) {
     const int N = tv.rows;
     const int K = tv.width;
@@ -13241,6 +13350,9 @@ struct GpuModel::Impl {
     void dense_base_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
         const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
         if (exact_rows && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu) {
+#ifndef STRATA_USE_HIP
+            if (verifying && is_sm89() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
+#endif
             launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream);
             return;
         }
