@@ -5054,6 +5054,8 @@ int main(int argc, char** argv) {
         set_test_env("IK2_Q8_MV", "1");
         for (int T : {4, 28})
             for (int type : {k::kIQ4_NL, k::kQ8_0}) test_indexed_verify(type, T);
+        // Eight picks exercise the gfx1201 single-token launch against the grouped path.
+        test_indexed_verify(k::kIQ4_NL, 1);
         return g_fail ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--batch-group")) {
