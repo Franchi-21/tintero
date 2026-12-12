@@ -1091,6 +1091,30 @@ def test_spread_windows(engine, model, tmp, draft):
     return compare_prefix("spread windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
 
 
+def test_trim_open_budget(engine, model, tmp, draft):
+    """The server leaves eight positions free when the caller omits max_tokens."""
+    long_prompt = [(7 * i + 3) % 120 for i in range(384)]
+    lines = [request_line(long_prompt)]
+    short = [(11 * i + 1) % 120 for i in range(61)]
+    ids = ",".join(map(str, short))
+    for seed in range(3):
+        lines.append(f"GEN {512 - 8 - len(short)} temperature=1 top_k=20 top_p=.95 seed={seed} {ids}")
+    lines.append(request_line(long_prompt))
+    env = dict(TINTERO_QWEN4_ELASTIC="1", TINTERO_QWEN4_PREFILL_CHUNK="32",
+               TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_CACHE_TRACE="1000000")
+    _, control = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0", TINTERO_QWEN4_PREFIX_TRIM="0"), draft)
+    _, trimmed = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX_TRIM="1"), draft)
+    log = (tmp / "serve.err").read_text()
+    if "elastic=vmm" in log and "qwen4 kv shrink: 384 -> 64 tokens" not in log:
+        print("[FAIL] KV stayed mapped after replacing a long prompt")
+        return False
+    if not any(len(short) + len(row["ids"]) - 1 > 64 for row in trimmed[1:-1]):
+        print("[FAIL] no completion grew past the initial KV capacity")
+        return False
+    steps = [(f"turn {i}", reuse, False) for i, reuse in enumerate([0, 0, len(short), len(short), 0])]
+    return compare_prefix("open completion budget", steps, control, trimmed)
+
+
 def test_verify_decode_math(engine, model, tmp, draft, label):
     """Compare cached greedy verification directly with GPU single-token decoding."""
     prompts = [[1, 5, 17, 42, 99, 3], [(i * 7 + 3) % 120 for i in range(40)]]
@@ -1949,6 +1973,8 @@ def main():
             print(f"[{'PASS' if ok else 'FAIL'}] {label} window vs chunked prefill")
             all_ok &= ok
 
+        if not test_trim_open_budget(engine, split1, tmp, draft):
+            all_ok = False
         if not test_spread_windows(engine, split1, tmp, draft):
             all_ok = False
         if not test_prefix_windows(engine, split1, tmp, draft):

@@ -68,7 +68,7 @@ public:
     std::vector<uint8_t> park_prefix();
     void unpark_prefix(const std::vector<uint8_t>& data);
     void forget_prefix();
-    void replace_prefix(int next_ctx);
+    void replace_prefix(int prompt_tokens);
 
     void reset();
     bool supports_ablate() const;

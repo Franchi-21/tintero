@@ -12918,11 +12918,16 @@ struct GpuModel::Impl {
         kv_mapped_ctx = target_ctx;
     }
 
-    void replace_prefix(int next_ctx) {
+    void replace_prefix(int prompt_tokens) {
         // The protocol has restored the shared rows and discarded the old prompt.
         // Reuse checkpoint allocations, but stop pinning KV for obsolete positions.
         for (auto& state : prefix_states) state.position = -1;
-        shrink_kv_to_floor(std::max(pos, next_ctx));
+        // Without max_tokens the server permits the entire remaining context.
+        // Leave one KV growth unit beyond the prompt at most. Decode maps more on demand.
+        if (!elastic_enabled) return;
+        const int live = std::max(pos, prompt_tokens);
+        const int spare = std::min(max_ctx - live, kv_floor_ctx - live % kv_floor_ctx);
+        shrink_kv_to_floor(live + spare);
     }
 
     void shrink_kv_to_floor(int required = 0) {
@@ -12948,6 +12953,8 @@ struct GpuModel::Impl {
                 L.d_pooled_keys.resize(size_t(pools) * L.index_dim * sizeof(__half));
             }
         }
+        if (cache.trace_every)
+            std::fprintf(stderr, "qwen4 kv shrink: %d -> %d tokens\n", kv_mapped_ctx, min_ctx);
         kv_mapped_ctx = min_ctx;
         if (cache.total_rows > 0) grow_vram_pools();
     }
@@ -20542,7 +20549,7 @@ void GpuModel::verify_batch(const std::vector<VerifyRow>& rows) { impl_->verify_
 size_t GpuModel::parked_prefix_bytes() const { return impl_->parked_prefix_bytes(); }
 std::vector<uint8_t> GpuModel::park_prefix() { return impl_->park_prefix(); }
 void GpuModel::unpark_prefix(const std::vector<uint8_t>& data) { impl_->unpark_prefix(data); }
-void GpuModel::replace_prefix(int next_ctx) { impl_->replace_prefix(next_ctx); }
+void GpuModel::replace_prefix(int prompt_tokens) { impl_->replace_prefix(prompt_tokens); }
 void GpuModel::forget_prefix() { impl_->forget_prefix(); }
 GpuModel::~GpuModel() = default;
 void GpuModel::reset() { impl_->reset(); }

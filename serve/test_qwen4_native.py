@@ -144,6 +144,27 @@ for line in sys.stdin:
             self.assertEqual(launch.call_args.args,
                              ("build/tintero", ["--model", str(model), "--draft", "models/dflash2-Qwen4-35B-A3B-Q8_0.gguf", "--max-context", "8192"]))
 
+    def test_iq3_prefix_trim_preserves_open_completion_budget(self):
+        class EngineLaunched(Exception):
+            pass
+
+        preset = ROOT / "docs/qwen4/native-iq3-xxs.json"
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.gguf"
+            model_header(model)
+            with redirect_stdout(io.StringIO()), patch.object(server, "StrataEngine", side_effect=EngineLaunched) as launch:
+                with self.assertRaises(EngineLaunched):
+                    server.main(["--engine", "tintero", "--config", str(preset), "--model", str(model), "--port", "0"])
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX"], "1")
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX_TRIM"], "1")
+            args = launch.call_args.args[1]
+            context = int(args[args.index("--max-context") + 1])
+            engine = MagicMock(max_context=context, info={"engine_kind": "qwen4"})
+            service = server.Service(engine, *server.gguf_frontend(model))
+            self.assertEqual(service._completion_budget(14, None), 131050)
+            self.assertEqual(service._completion_budget(14, 256), 256)
+
     def test_vision_preset_handshake_and_model_override(self):
         class EngineLaunched(Exception):
             pass
