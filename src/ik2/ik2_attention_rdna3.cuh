@@ -35,6 +35,20 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
                                int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     static_assert(Waves == 1 || Prefill || Block);
     const int lane = threadIdx.x & 31, l = lane & 15, hi = lane >> 4;
+    // gfx1201 can read the interleaved K rows directly from LDS. Keep QK and
+    // softmax in the original order, but consume PV in native accumulator order.
+#if defined(__gfx1201__)
+    constexpr bool native = true;
+    const int key_row = 2 * (l & 7) + (l >> 3);
+#else
+    constexpr bool native = false;
+    const int key_row = l;
+#endif
+    // A row of K spans 256 bytes. XOR its low row bits into the fragment
+    // index to spread simultaneous reads across LDS banks. Apply the same
+    // permutation to the transposed V stores within each 16-feature group.
+    const auto lds_index = [](int row, int col) { return native ? col ^ (row & 7) : col; };
+    const auto output_row = [&](int i) { return native ? 8 * hi + i : 2 * i + hi; };
     const int wave = threadIdx.x >> 5;
     const int split = blockIdx.y, splits = gridDim.y, tile = (blockIdx.z * Waves + wave) * 16;
     const int group = H / Hkv, kv_head = Prefill ? blockIdx.x / group : blockIdx.x;
@@ -148,7 +162,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
                     tile_row_offset(t) + d * 16;
                 AttnHalf16 k = {};
                 if (kp < end) k = fragment(kc_tile, src);
-                keys[t][d] = k;
+                keys[t][lds_index(t, d)] = k;
                 if constexpr (Paged) {
                     AttnHalf16 v = fragment(vc_tile, page + f * 16);
                     if (key + 16 > end) {
@@ -161,7 +175,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
                     if (kp < end) v = fragment(vc_tile, src);
 #pragma unroll
                     for (int i = 0; i < 16; ++i)
-                        reinterpret_cast<_Float16*>(columns)[(d * 16 + i) * 16 + t] = v[i];
+                        reinterpret_cast<_Float16*>(columns)[(d * 16 + lds_index(d, i)) * 16 + t] = v[i];
                 }
             }
             __syncthreads();
@@ -173,7 +187,8 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
                 if (key_l < end) k = fragment(kc_tile, (Paged ? page + l * 128 : off) + d * 16);
                 dot = ik2::wmma_f16(k, register_q ? query_reg[d] : query[l][d], dot);
             } else {
-                dot = ik2::wmma_f16(keys[l][d], register_q ? query_reg[d] : query[l][d], dot);
+                const AttnHalf16 k = keys[key_row][lds_index(key_row, d)];
+                dot = ik2::wmma_f16<native>(k, register_q ? query_reg[d] : query[l][d], dot);
             }
         }
         if constexpr (!StageKV && !Paged) {
@@ -223,7 +238,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
             sum *= rescale;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float factor = __shfl(rescale, 2 * i + hi, 32);
+                const float factor = __shfl(rescale, output_row(i), 32);
 #pragma unroll
                 for (int d = 0; d < 8; ++d) out[d][i] *= factor;
             }
@@ -250,8 +265,8 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
             } else if constexpr (!StageKV) {
 #pragma unroll
                 for (int t = 0; t < 16; ++t) value[t] = values[t][16 * d + l];
-            } else value = columns[16 * d + l];
-            out[d] = ik2::wmma_f16(prob, value, out[d]);
+            } else value = columns[16 * d + (Paged ? l : lds_index(d, l))];
+            out[d] = ik2::wmma_f16<native>(prob, value, out[d]);
         }
         if constexpr (!Paged || StageKV) __syncthreads();
     }
@@ -263,7 +278,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int dest = 2 * i + hi;
+        const int dest = output_row(i);
         if (dest < queries) {
             const size_t row = (size_t)token(dest) * H + head(dest);
             float* part = scratch + (row * splits + split) * 130;
