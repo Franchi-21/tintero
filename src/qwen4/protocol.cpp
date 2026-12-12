@@ -575,6 +575,9 @@ struct Session {
         const char* reason = "length";
         const bool drafting = gpu_model && gpu_model->has_draft() && !has_images;
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
+        const bool serial_verify = env_flag("TINTERO_QWEN4_SERIAL_VERIFY");
+        if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
+            throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
         // Use the full draft vocabulary while any of the last 32 input or emitted IDs
         // is outside the configured range. Target verification is unchanged.
@@ -682,6 +685,17 @@ struct Session {
         while (id >= 0 && !stop) {
             if (spec_metrics_on) pending_metrics.emit();
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
+            if (serial_verify) {
+                // A second, causally invisible row selects the same Q8 kernels as
+                // multi-row verification. Never sample it or retain its state.
+                const int rows[2] = {id, 0};
+                const size_t read = req.prompt.size() + out.size() - 1;
+                const int count = read + 1 < static_cast<size_t>(context) ? 2 : 1;
+                verify_rows = gpu_model->verify(rows, count, compact);
+                gpu_model->keep(1);
+                id = pick_row(verify_rows, 0);
+                continue;
+            }
             if (!drafting) {
                 if (rid.empty()) logits = step_model(id, true, compact);
                 else co_yield BatchYield::decode(slot, req.lora_generation, id, &logits, compact);
@@ -715,10 +729,17 @@ struct Session {
                     continue;
                 }
                 const bool sample_draft = (req.sampling.temp > 0.0) && !env_flag("TINTERO_QWEN4_DFLASH_GREEDY");
+                const bool coupled = env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
                 double uniforms[kMaxDflashVerify] = {};
                 if (sample_draft) {
                     std::uniform_real_distribution<double> udist(0.0, 1.0);
-                    for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
+                    if (coupled) {
+                        // Preview the target draws. Only verified tokens advance the request RNG.
+                        auto preview = rng;
+                        for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(preview);
+                    } else {
+                        for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
+                    }
                 }
                 const auto t_d0 = Clock::now();
                 const DraftBatch batch = gpu_model->draft_block(
@@ -739,7 +760,7 @@ struct Session {
                 int next_id = -1;
                 bool finished = false;
                 int acc_this = 0;
-                if (req.sampling.temp <= 0.0) {
+                if (req.sampling.temp <= 0.0 || coupled) {
                     for (int j = 0; j < got; ++j) {
                         const int target_tok = pick_row(verify_rows, j);
                         ++drafted;

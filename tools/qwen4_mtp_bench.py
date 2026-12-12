@@ -1,4 +1,4 @@
-"""Sweep Qwen4 MTP or DFlash2 policies against greedy single-token decoding.
+"""Sweep Qwen4 MTP or DFlash2 policies against seeded single-token decoding.
 
 Pass one comma-separated token ID file per prompt. Each configuration uses a
 fresh native process. The first run of each prompt is included in the output.
@@ -11,8 +11,9 @@ import subprocess
 import sys
 
 
-def generate(proc, prompt, length):
-    proc.stdin.write(f"GEN {length} temperature=0 seed=42 {prompt}\n")
+def generate(proc, prompt, length, sampled, seed):
+    sampling = "temperature=1 top_k=20 top_p=0.95" if sampled else "temperature=0"
+    proc.stdin.write(f"GEN {length} {sampling} seed={seed} {prompt}\n")
     proc.stdin.flush()
     tokens = []
     for line in proc.stdout:
@@ -46,10 +47,14 @@ def first_mismatch(reference, tokens):
 
 
 def run(args, prompts, steps, threshold, reference):
-    env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0)),
+    env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
+               TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
-               TINTERO_QWEN4_PREFIX="0", TINTERO_QWEN4_SUFFIX_DRAFT="0",
+               TINTERO_QWEN4_PREFIX="0", TINTERO_QWEN4_SUFFIX_DRAFT=str(int(args.suffix_first)),
+               TINTERO_QWEN4_SUFFIX_FIRST=str(int(args.suffix_first)),
                TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1")
+    if args.suffix_first:
+        env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = "6"
     cmd = [str(args.engine.resolve()), "--model", str(args.model), "--max-context", str(args.context), "--serve"]
     mode = "reference" if not steps else "dflash" if args.dflash else "mtp"
     if mode == "dflash":
@@ -70,7 +75,7 @@ def run(args, prompts, steps, threshold, reference):
                 raise RuntimeError(f"requested {mode} head is inactive")
             for rep in range(args.repeat):
                 for name, prompt in prompts.items():
-                    result = generate(proc, prompt, args.length)
+                    result = generate(proc, prompt, args.length, args.sampled, args.seed)
                     if not result["tokens"] or (not steps and result["offered"]):
                         raise RuntimeError("invalid generation or unexpected drafts in the reference")
                     if steps and result["generated"] > 2 and not result["offered"]:
@@ -78,6 +83,9 @@ def run(args, prompts, steps, threshold, reference):
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
+                                          serial_verify=args.serial_verify, sampled=args.sampled, seed=args.seed, suffix_first=args.suffix_first,
+                                          prompt_tokens=prompt.count(",") + 1,
+                                          total_ms=result["prompt_ms"] + result["decode_ms"],
                                           min_p=threshold if mode == "mtp" else None,
                                           first_mismatch=mismatch, **result)), flush=True)
             proc.stdin.write("QUIT\n")
@@ -90,11 +98,66 @@ def run(args, prompts, steps, threshold, reference):
     return ok
 
 
+def edit_prompt(model, length):
+    """Build an exact-length source-editing prompt from the model's own tokenizer."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from serve.server import gguf_frontend
+
+    tokenizer, _ = gguf_frontend(model)
+    source = """import csv
+from collections import defaultdict
+from pathlib import Path
+
+
+def summarize(path, threshold):
+    totals = defaultdict(int)
+    rejected = []
+    with Path(path).open(newline="", encoding="utf-8") as stream:
+        for i, record in enumerate(csv.DictReader(stream), start=2):
+            name = record["name"].strip()
+            if not name:
+                rejected.append((i, "missing name"))
+                continue
+            try:
+                value = int(record["value"])
+            except ValueError:
+                rejected.append((i, "invalid value"))
+                continue
+            if value >= threshold:
+                totals[name] += value
+    return dict(totals), rejected
+
+
+def report(inputs, threshold, output):
+    with Path(output).open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["source", "name", "total"])
+        for path in sorted(inputs):
+            totals, rejected = summarize(path, threshold)
+            for name in sorted(totals):
+                writer.writerow([path, name, totals[name]])
+            for line, problem in rejected:
+                print(f"{path} at line {line} has {problem}")
+"""
+    edit = tokenizer.encode(
+        "Original Python source:\n\n" + source +
+        "\nRevised Python source (rename threshold to cutoff everywhere, preserving all other code):\n\n" +
+        source[:80])
+    if length < len(edit):
+        raise ValueError(f"--edit-tokens must be at least {len(edit)} for this tokenizer")
+    context = []
+    i = 0
+    while len(context) < length - len(edit):
+        context.extend(tokenizer.encode(f"# Build log {i}: checked file {i % 41}, all tests passed.\n"))
+        i += 1
+    return context[:length - len(edit)] + edit
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
     parser.add_argument("model", type=Path)
-    parser.add_argument("prompts", type=Path, nargs="+")
+    parser.add_argument("prompts", type=Path, nargs="*")
     parser.add_argument("--steps", type=int, nargs="+", choices=range(1, 8), default=[3, 5, 7])
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--min-p", type=float, nargs="+", default=[0.55])
@@ -102,7 +165,19 @@ def main():
     parser.add_argument("--length", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--context", type=int, default=131072)
+    parser.add_argument("--sampled", action="store_true", help="use the IQ3_XXS preset sampling parameters")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--suffix-first", action="store_true", help="try up to seven matches before chaining MTP")
+    parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
+    parser.add_argument("--serial-verify", action="store_true",
+                        help="advance one token at a time using the multi-row verification arithmetic")
     args = parser.parse_args()
+    if not args.prompts and args.edit_tokens is None:
+        parser.error("provide a prompt file or --edit-tokens")
+    if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
+        parser.error("edit prompt and output must fit the context")
+    if args.suffix_first and args.dflash:
+        parser.error("--suffix-first requires embedded MTP")
     if args.length < 3 or args.repeat < 1 or any(not 0 <= p <= 1 for p in args.min_p):
         parser.error("length must be >=3, repeat >=1 and thresholds in [0,1]")
     prompts = {}
@@ -111,6 +186,12 @@ def main():
         if len(ids) + args.length > args.context or min(ids) < 0:
             parser.error(f"invalid token or context exceeded in {path}")
         prompts[str(path)] = ",".join(map(str, ids))
+    if args.edit_tokens is not None:
+        try:
+            ids = edit_prompt(args.model, args.edit_tokens)
+        except ValueError as exc:
+            parser.error(str(exc))
+        prompts[f"python-edit-{len(ids)}"] = ",".join(map(str, ids))
     reference = {}
     ok = run(args, prompts, 0, 0, reference)
     for steps in args.steps:

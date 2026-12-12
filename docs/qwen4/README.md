@@ -194,7 +194,7 @@ TINTERO_QWEN4_KV_Q8=1 python3 tools/qwen4_mtp_bench.py ./build/tintero \
 
 To test DFlash2 on the same target, replace `--min-p 0.55` with `--dflash models/dflash2-Qwen4-35B-A3B-Q8_0.gguf`. The reference runs without the external head. The sweep sets `TINTERO_QWEN4_DRAFT_N` for each requested width and checks the active head at startup. The `mode` field identifies `reference`, `mtp` or `dflash`. For DFlash2, `offered` counts proposals examined through the first rejection. Use the `proposed` histogram in the stderr metrics to count all generated proposals.
 
-The benchmark starts a fresh process for the reference with MTP disabled and for each combination of draft length and threshold. It disables prefix reuse, suffix drafting and saved expert profiles. Each JSON line records one request, including the first after loading. Decode throughput excludes the first token. `accepted_per_ms` counts accepted drafts per millisecond of total decode time. A non-null `first_mismatch` gives the first differing token position, starting at 1, relative to the first reference run for that prompt. The sweep finishes all configurations and exits with status 1 on any mismatch.
+By default, the benchmark starts a fresh process for the reference with MTP disabled and for each combination of draft length and threshold. It disables prefix reuse, suffix drafting and saved expert profiles. Each JSON line records one request, including the first after loading. Decode throughput excludes the first token. `accepted_per_ms` counts accepted drafts per millisecond of total decode time. A non-null `first_mismatch` gives the first differing token position, starting at 1, relative to the first reference run for that prompt. The sweep finishes all configurations and exits with status 1 on any mismatch.
 
 On an L4 with 10,600 MiB free, both draft lengths reproduced all 256 reference IDs on a code continuation. On a prose continuation they agreed with each other but diverged from the reference at token 13 in both repetitions. Agreement between draft lengths alone does not establish parity with single-token decoding.
 
@@ -208,6 +208,21 @@ On the same two short prompts, five-step MTP with this option matched all 256 ID
 | Code | 54.9 | 134.3 | 108.0 |
 
 The default MTP prose run generated a different continuation. The opt-in mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
+
+#### Measuring the fast verification path
+
+The default `TINTERO_QWEN4_VERIFY_DECODE_MATH=0` dispatches several Q8 kernels only for multi-row verification. For a seeded comparison with those kernels, add `--serial-verify`. This reference loads the MTP block for snapshot storage, makes no proposals and advances one token per call. A second padding row selects multi-row arithmetic. The engine consumes only the first distribution and rolls back the padding row. This is a parity reference, not a speed baseline. Without this option the reference uses the ordinary one-row decoder. Keep `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` for tests against that decoder.
+
+Use `--sampled` for temperature 1, top-k 20 and top-p 0.95. The default seed is 42. For DFlash2, set `TINTERO_QWEN4_DFLASH_COUPLED=1` to preview a copy of the target RNG and accept only tokens matching the target draw. The default rejection sampler consumes different random draws and can return different sequences under the same seed.
+
+The following commands take an engine path and the first model shard in the shell variables `engine` and `model`. The edit benchmark generates a CSV processing script with a variable rename request, preceded by enough synthetic log entries to reach the requested input length. It uses the tokenizer embedded in the model. Omit `--suffix-first` to disable suffix drafting for the control.
+
+```sh
+python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --length 128 --suffix-first
+python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 131040 --length 32 --suffix-first --repeat 1
+```
+
+On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verification reference for 24 responses of 256 tokens each. The four sampled prompts covered Python, English prose, Spanish and Rust. The Python and English prompts also ran greedy. DFlash2 with three and five proposals matched on greedy requests. For sampling, coupling matched all 16 fast-mode responses tested, with a speed cost on prose. The uncoupled sampler matched none of 32 sampled responses. On the first 60 teacher-forced positions after the initial output of each of four prompts, verification widths 2, 4 and 6 gave identical full logits. Mean KL divergence from the original single-row distribution to the fast distribution was 0.00392 nats per position. Ten of 240 positions changed the top candidate.
 
 #### Reusing passages during edits
 
