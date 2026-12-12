@@ -1000,8 +1000,8 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
                           cold, warm)
 
 
-def test_mtp_decode_math(engine, model, tmp, draft):
-    """Compare cached greedy MTP directly with GPU single-token decoding."""
+def test_verify_decode_math(engine, model, tmp, draft, label):
+    """Compare cached greedy verification directly with GPU single-token decoding."""
     prompts = [[1, 5, 17, 42, 99, 3], [(i * 7 + 3) % 120 for i in range(40)]]
     lines = ["GEN 32 temperature=0 " + ",".join(map(str, prompt)) for prompt in prompts]
     env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_PREFIX": "0",
@@ -1017,7 +1017,7 @@ def test_mtp_decode_math(engine, model, tmp, draft):
         and not a["drafted"] and b["drafted"] > 0
         for a, b in zip(reference, verified)
     )
-    print(f"[{'PASS' if ok else 'FAIL'}] low-bit MTP with single-token arithmetic")
+    print(f"[{'PASS' if ok else 'FAIL'}] low-bit {label} with single-token arithmetic")
     return ok
 
 
@@ -1580,8 +1580,9 @@ def main():
         lowbit_dir = tmp / "lowbit_quants"
         lowbit_dir.mkdir()
         lowbit_model, _, lowbit_draft = build_mini_qwen4(lowbit_dir, low_bit=True)
-        if not test_mtp_decode_math(engine, lowbit_model, tmp, lowbit_draft):
-            all_ok = False
+        for label, head in (("MTP", lowbit_draft), ("DFlash2", dflash)):
+            if not test_verify_decode_math(engine, lowbit_model, tmp, head, label):
+                all_ok = False
         extra_refs = {}
         for qname, qmodel, qprompt, qgen, qdraft in (
                 ("extra quants dense", extra_model, [1, 5, 17, 42, 99, 3], 12, None),

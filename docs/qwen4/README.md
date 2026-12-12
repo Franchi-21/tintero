@@ -136,7 +136,7 @@ For a separate warm-cache check, each process alternated six requests per prompt
 
 A second 131,040-token prompt interleaved source code with three two-word phrases at 10%, 50% and 90% depth. Both c78cdb32 and 04da6bbc recovered all three associations twice. All four runs agreed on the first-token logits byte for byte and on the 32 generated IDs. In launch order, prefill took 112.7 s (candidate), 54.1 s and 56.2 s (baseline), and 52.4 s (candidate). The first run was much slower, so these timings do not establish a long-context speedup. This single retrieval prompt covers only one aspect of long-context quality.
 
-### Comparing MTP with greedy single-token decoding
+### Comparing MTP and DFlash2 with greedy single-token decoding
 
 Use one file of comma-separated token IDs per prompt. For example, to test the embedded MTP head at two draft lengths, run
 
@@ -146,11 +146,13 @@ TINTERO_QWEN4_KV_Q8=1 python3 tools/qwen4_mtp_bench.py ./build/tintero \
   code.ids prose.ids --steps 4 5 --min-p 0.55 --repeat 2 > sweep.jsonl
 ```
 
+To test DFlash2 on the same target, replace `--min-p 0.55` with `--dflash models/dflash2-Qwen4-35B-A3B-Q8_0.gguf`. The reference runs without the external head. The sweep sets `TINTERO_QWEN4_DRAFT_N` for each requested width and checks the active head at startup. The `mode` field identifies `reference`, `mtp` or `dflash`. For DFlash2, `offered` counts proposals examined through the first rejection. Use the `proposed` histogram in the stderr metrics to count all generated proposals.
+
 The benchmark starts a fresh process for the reference with MTP disabled and for each combination of draft length and threshold. It disables prefix reuse, suffix drafting and saved expert profiles. Each JSON line records one request, including the first after loading. Decode throughput excludes the first token. `accepted_per_ms` counts accepted drafts per millisecond of total decode time. A non-null `first_mismatch` gives the first differing token position, starting at 1, relative to the first reference run for that prompt. The sweep finishes all configurations and exits with status 1 on any mismatch.
 
 On an L4 with 10,600 MiB free, both draft lengths reproduced all 256 reference IDs on a code continuation. On a prose continuation they agreed with each other but diverged from the reference at token 13 in both repetitions. Agreement between draft lengths alone does not establish parity with single-token decoding.
 
-For a closer comparison, set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` on the same command. This opt-in mode uses the single-token projection arithmetic and split-KV reduction order during single-request MTP verification. It keeps expert grouping and CUDA graph replay. It does not change the preset.
+For a closer comparison, set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` on the same command. This opt-in mode uses the single-token projection arithmetic and split-KV reduction order during single-request MTP and DFlash2 verification with up to seven draft tokens. It keeps expert grouping and CUDA graph replay. It does not change the preset.
 
 On the same two short prompts, five-step MTP with this option matched all 256 IDs twice per prompt. For the first 64 steps of the prose example, a separate run with full logits instead of the top-20 shortlist matched all 248,320 logits per step bit for bit. Mean greedy decode rates in tokens/s over two runs on the L4 were
 
@@ -160,6 +162,19 @@ On the same two short prompts, five-step MTP with this option matched all 256 ID
 | Code | 54.9 | 134.3 | 108.0 |
 
 The default MTP prose run generated a different continuation. The opt-in mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
+
+#### External drafter on the mixed IQ3_XXS checkpoint
+
+One L4 run with 10,600 MiB free compared the embedded MTP head against Q8_0 DFlash2. Each process generated 256 tokens for code and prose twice. The table shows the second request per prompt in tokens/s, with Q8 KV, a 131,072-token context limit, prefix reuse off and suffix drafting off.
+
+| Drafter | Strict prose | Strict code | Default math prose | Default math code |
+|---|---:|---:|---:|---:|
+| MTP, 5 steps, threshold 0.55 | 110.47 | 134.48 | 121.85 | 138.09 |
+| DFlash2, 3 steps | 87.73 | 114.16 | 121.21 | 129.48 |
+| DFlash2, 5 steps | 78.17 | 122.71 | 111.54 | 137.47 |
+| DFlash2, 7 steps | 67.48 | 125.48 | 97.06 | 136.00 |
+
+All strict requests reproduced the greedy reference IDs. With default math, the prose diverged at token 13. These are single warm observations on two short prompts. DFlash2 at width seven accepted 28% of all proposed positions on strict prose and 66% on strict code. The longer block made prose verification more expensive per accepted token.
 
 #### Reusing FP32 activations during MTP verification
 
@@ -247,7 +262,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_CACHE_GRAPH` | Run decode and MTP verify steps as CUDA graphs while the expert cache is in use (default 1; 0 disables). A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). |
 | `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
 | `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
-| `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Set to 1 to use single-token arithmetic for dense projections, routed experts and split-KV attention during single-request MTP verification. Slower, useful for greedy parity checks. Default 0. Leaves prefill, the draft head, DFlash2 and batched verification unchanged. |
+| `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Set to 1 to use single-token arithmetic for dense projections, routed experts and split-KV attention during single-request MTP or DFlash2 verification with up to seven draft tokens per block. Slower, useful for greedy parity checks. Default 0. Leaves prefill, the draft head, larger verification blocks and batched verification unchanged. |
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
 | `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |

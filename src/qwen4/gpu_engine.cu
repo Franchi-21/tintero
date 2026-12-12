@@ -19749,7 +19749,7 @@ struct GpuModel::Impl {
             bool previous;
             ~RestoreRows() { flag = previous; }
         } restore_rows{exact_rows, exact_rows};
-        exact_rows = verify_decode_math && has_mtp && count <= kGemvMaxTokens;
+        exact_rows = verify_decode_math && (has_mtp || has_dflash) && count <= kGemvMaxTokens;
         verifying = true;
         verify_from_batch = false;
         verify_start = pos;
