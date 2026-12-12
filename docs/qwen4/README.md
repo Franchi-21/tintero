@@ -161,6 +161,18 @@ A separate run used 130,048 input tokens, a 1,024-token generation limit, sample
 
 All 28 speculative responses across both context sizes matched the corresponding serial Q8 tokens and first-token logits. All 36 responses including references returned the expected values. This measures repeated edits to a shared prompt. It does not increase the raw speed of reading a new repository.
 
+For a smaller RAM budget, try `TINTERO_QWEN4_PREFIX_WINDOWS=3` together with `TINTERO_QWEN4_PREFIX_SPREAD=1`. The two most recent boundaries stay available for small changes near the end. Remaining points go as far as possible from the start and the already selected boundaries. This trades some coverage near the end for earlier edits. With one or two points, the policies are identical. Unset `TINTERO_QWEN4_PREFIX_SPREAD` to retain only the latest windows. Neither policy copies states that would be evicted during the same read.
+
+A separate L4 test changed the late, middle and late files in sequence over 130,048 input tokens. It used the same Q8 and MTP settings as the previous long run. Each row represents one process. Times include generation and exclude the initial read and exact repeat.
+
+| Policy | Host state | Tokens reused per edit | Three edits |
+|---|---:|---|---:|
+| Last three | 192 MiB | 114,688 / 0 / 114,688 | 58.57 s |
+| Three spread across the prompt | 192 MiB | 114,688 / 57,344 / 114,688 | 39.69 s |
+| All fifteen | 962 MiB | 114,688 / 57,344 / 114,688 | 39.84 s |
+
+All 15 speculative responses matched serial Q8 tokens and first-token logits. The equal reuse counts depend on the edit positions. For example, an edit just after token 106,496 can reuse that boundary with the last three checkpoints, while the spread policy falls back to 57,344.
+
 ### L4 decode comparison
 
 Parallel expert grouping and CUDA byte permutations for IQ4_XS reduced decode time on the same mixed IQ3_XXS checkpoint. The table shows median tokens/s on one L4 with 10,600 MiB free before launch. Both builds used Q8 KV, five MTP steps and a 131,072-token context limit. Prefix reuse and saved expert profiles were disabled.
@@ -527,6 +539,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
+| `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, keep the last two and distribute the rest across the shared prompt. Default off. |
 | `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Keep the latest N prefill window states in RAM for edits to a cached text prompt. Single request only, without live LoRA or DFlash2. Range 0–16, default 0. |
 | `TINTERO_QWEN4_PREFIX_FORK=1` | With prefix caching enabled, save the last complete chunk shared by two prompts when their endings differ. Use this for repeated edits or questions about the same document. The first edit may still require a full read. Appending to an edited prompt can replay more of the tail. Default off. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |

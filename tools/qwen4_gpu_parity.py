@@ -1060,10 +1060,30 @@ def test_prefix_windows(engine, model, tmp, draft):
     ]
     lines = [request_line(prompt) for _, prompt, _ in steps]
     env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW="0",
-               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="4")
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="4", TINTERO_QWEN4_PREFIX_SPREAD="0")
     _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
     _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
     return compare_prefix("host windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
+
+
+def test_spread_windows(engine, model, tmp, draft):
+    """Edit a prompt at multiple depths, including a change before all retained states."""
+    c = 32
+    prompt = [(7 * i + 3) % 120 for i in range(15 * c + 3)]
+    steps = [("cold", prompt.copy(), 0)]
+    for window, expected in [(14, 14), (7, 7), (12, 7), (5, 0), (14, 14)]:
+        prompt[window * c + 1] ^= 1
+        steps.append((f"change after window {window}", prompt.copy(), expected * c))
+    steps.append(("repeat", prompt.copy(), len(prompt)))
+    steps.append(("truncate at checkpoint", prompt[:14 * c], 7 * c))
+    steps.append(("extend", prompt, 14 * c))
+    lines = [request_line(ids) for _, ids, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW="0",
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="3",
+               TINTERO_QWEN4_PREFIX_SPREAD="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("spread windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
 
 
 def test_verify_decode_math(engine, model, tmp, draft, label):
@@ -1924,6 +1944,8 @@ def main():
             print(f"[{'PASS' if ok else 'FAIL'}] {label} window vs chunked prefill")
             all_ok &= ok
 
+        if not test_spread_windows(engine, split1, tmp, draft):
+            all_ok = False
         if not test_prefix_windows(engine, split1, tmp, draft):
             all_ok = False
         if not test_prefix_fork(engine, split1, tmp, draft):

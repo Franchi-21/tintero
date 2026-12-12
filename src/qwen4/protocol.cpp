@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
+#include "prefix_windows.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 #include "../spec_metrics.hpp"
@@ -569,11 +570,22 @@ struct Session {
         history.reset(req.sampling, req.prompt);
         if (gpu_model) {
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
+            std::vector<size_t> keep;
+            if (window_limit && reused < total) {
+                std::vector<size_t> boundaries;
+                for (const auto& entry : windows) boundaries.push_back(entry.first);
+                for (size_t off = reused; off < total; off += step_w) {
+                    if (off && off % chunk_sz == 0 && !windows.count(off)) boundaries.push_back(off);
+                }
+                keep = prefix_window_plan(boundaries, window_limit, env_flag("TINTERO_QWEN4_PREFIX_SPREAD"));
+                std::erase_if(windows, [&](const auto& entry) {
+                    return !std::binary_search(keep.begin(), keep.end(), entry.first);
+                });
+            }
             size_t read = reused;
             for (size_t off = reused; off < total && !stop; off += step_w) {
                 if (live_lora) select_lora(req.lora_generation);
-                if (window_limit && off && off % chunk_sz == 0 && !windows.count(off)) {
-                    while (windows.size() >= window_limit) windows.erase(windows.begin());
+                if (!keep.empty() && std::binary_search(keep.begin(), keep.end(), off) && !windows.count(off)) {
                     windows.emplace(off, gpu_model->save_window_state(static_cast<int>(off)));
                 }
                 if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
