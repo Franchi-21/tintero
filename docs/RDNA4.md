@@ -53,9 +53,38 @@ With 2,048-token chunks, median prefill time fell from 1.065 to 0.720 seconds fo
 
 The 512-chunk control had variable decode times at 2,048 input tokens (0.751, 0.677 and 0.728 seconds versus 0.680, 0.675 and 0.676 in the earlier run). Treat this as a prefill improvement only. Changing chunk boundaries can change greedy outputs. All three configurations passed both short Paris checks. Answer quality on longer prompts remains unverified.
 
-### Kernel experiments on gfx1201
+### Single-token decode on gfx1201
 
-The following experiments used synthetic inputs and HIP events. They informed the choice to keep the kernels from `3f43d5ac` unchanged.
+The [Prefill preset](inkling2-mini/ik2-mini-gfx1201-prefill.json) enables the IQ4_NL and planar Q8 paths used here. Rebuild the HIP binary to pick up the changes. No new environment variables are needed.
+
+On the original binary, a separate `rocprofv3 --kernel-trace` run used the five-token Paris prompt and 17 output tokens. After sorting dispatches by start time, we measured the 15 intervals between consecutive final argmax kernels. IQ4_NL gate/up and down accounted for 23.9% and 12.0% of summed kernel time. Fused attention projections accounted for another 19.3%. These fractions exclude host time and gaps between dispatches.
+
+* **IQ4_NL.** For eight picks at widths 2,304 and 1,152, each Wave32 processes one gate/up row or two down rows. Unrolling the eight-block steps exposes independent reads while retaining the lane reduction order and the cancellation check. Other shapes and grouped verification keep their existing launch dimensions.
+* **Planar Q8.** Each wave covers 128 input channels per step. At width 2,304, three groups of six steps cover the entire row without a remainder. The 3,072-wide output projection keeps its existing unroll factor.
+* **Expert counts.** The 128-expert router updates the usage counter in the lane that selected each expert. This saves one kernel launch per layer visit, or 48 per generated token with usage tracking enabled on this model.
+
+#### End-to-end decode results
+
+The control used `64b5d5c0` (the `3f43d5ac` engine with the Prefill preset). Both runs used the same GGUF, 4,096-token chunks, 32,768 positions, FP8 KV and greedy sampling. Each row shows the median of three uncached requests. Decode steps exclude the first output token. All 18 continuations matched the control exactly, covering 1,746 output token IDs. This comparison checks agreement with Prefill on the tested corpus only.
+
+| Input tokens | Decode steps | Control tok/s | Tuned tok/s | Gain | Control prefill (s) | Tuned prefill (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 64 | 97.12 | 100.63 | 3.62% | 0.309 | 0.310 |
+| 2,048 | 64 | 94.67 | 97.86 | 3.36% | 0.721 | 0.722 |
+| 4,096 | 64 | 93.57 | 96.82 | 3.48% | 1.295 | 1.301 |
+| 512 | 128 | 96.60 | 100.08 | 3.60% | 0.295 | 0.295 |
+| 2,048 | 128 | 94.26 | 97.49 | 3.43% | 0.695 | 0.694 |
+| 4,096 | 128 | 93.09 | 96.31 | 3.46% | 1.273 | 1.277 |
+
+Use the normal CMake link order. An experimental link that placed the replacement object ahead of the static libraries produced different continuations and slower prefill. Replacing the object inside `libik2_kernels.a` and using the original link order restored agreement. Only the latter binary contributes to the table. The cause of the link-order sensitivity remains open.
+
+The HIP indexed test now includes a single token with eight IQ4_NL picks. It compares hidden values, down projections and the combined output bit for bit with grouped verification. On the R9700 the final library passed 894 default checks, 896 with the Prefill environment, 50 indexed checks and 196 grouped checks.
+
+The modified translation unit passed syntax checks for gfx1100, gfx1151, gfx1200 and gfx1201. In the gfx1100 and gfx1151 device builds, all 134 original functions retained their instruction counts. Disassembly differences in those functions were address offsets in scalar adds. Both builds also contain two extra kernel specializations that the host selects only on gfx1201. No other GPU was tested physically.
+
+### Earlier kernel experiments on gfx1201
+
+The following experiments used synthetic inputs and HIP events. The initial chunk comparison kept the kernels from `3f43d5ac` unchanged. The later decode work combined changes in wave geometry and loop unrolling.
 
 * **Prefill.** Explicitly selecting eight FP16 values per lane from shared memory changed the dense FP16 median by less than 1% at the default K depth of 32. The compiler already emitted 128-bit LDS reads for the IQ4_NL fused gate/up kernel. Replacing masked reads for padded rows with reads from valid rows made both IQ4_NL projections slower in a test with 32 active rows per 64-row tile.
 * **Decode.** For each projection, we tested 1, 2 and 4 rows per wave with 1, 2, 4 and 8 waves per block. We rotated through eight sets of eight experts with widths 2,304 and 1,152. Results are medians of three runs, each with 64 warm-up launches and 11 intervals of 80 launches. The fastest IQ4_NL gate/up and down variants took 49.60 and 26.51 µs versus 51.23 and 27.32 µs with the current settings. Q8_0 took 76.39 and 40.53 µs versus 76.47 and 40.86 µs. The small differences in these isolated kernels do not establish an end-to-end decode gain.
@@ -66,7 +95,7 @@ Use the native `--serve-ik2` protocol, one stream, greedy decoding and FP8 KV. U
 
 ### Repeat the timing portion
 
-Run from the repository root with the HIP binary, model and tokenizer installed as in [the R9700 guide](HIP-PORT.md#radeon-ai-pro-r9700). Select the R9700 with `ROCR_VISIBLE_DEVICES` on multi-GPU hosts. Run each profile in a separate process with no external `IK2_*` overrides. Use commit `31ecbc9a` for the original baseline binary. The optional second argument overrides the preset's chunk size for the R9700 prefill comparison.
+Run from the repository root with the HIP binary, model and tokenizer installed as in [the R9700 guide](HIP-PORT.md#radeon-ai-pro-r9700). Select the R9700 with `ROCR_VISIBLE_DEVICES` on multi-GPU hosts. Run each profile in a separate process with no external `IK2_*` overrides. Use commit `31ecbc9a` for the original baseline binary. The optional second argument overrides the preset's chunk size. For the decode comparison, use the Prefill preset and run the second series in reverse offset order as shown below.
 
 ```sh
 python3 - docs/inkling2-mini/ik2-mini-gfx1201-fast.json <<'PYTHON'
@@ -94,9 +123,10 @@ with maya_requests(args, int(option("--max-context"))) as (request, _):
     smoke = [371, 151451, 149879, 151194, 149884]
     request(smoke, 2)
     request(ids[8:136], 17)
-    for n in (512, 2048, 4096):
-        times = [request(ids[i:i+n], 65) for i in range(3)]
-        print(n, times, median(n / p for p, _ in times), median(64 / d for _, d in times))
+    for steps, offsets in [(64, (0, 1, 2)), (128, (2, 1, 0))]:
+        for n in (512, 2048, 4096):
+            times = [request(ids[i:i+n], steps + 1) for i in offsets]
+            print(n, steps, times, median(n / p for p, _ in times), median(steps / d for _, d in times))
     request(smoke, 2)
 PYTHON
 ```
