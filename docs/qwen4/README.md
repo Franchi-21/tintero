@@ -99,6 +99,14 @@ On an L4 with 10,600 MiB free, the larger expert batch raised median warm prefil
 
 The short 32-token continuations after warm 8K reads ran at 49.39 and 48.98 tokens/s respectively. These timings include expert cache misses after prefill. With prefix reuse and sampling enabled (temperature 1, top-k 20, top-p 0.95, seed 42), both batch sizes also generated identical IDs on an 8K request, an exact repeat and an extension to 131,040 tokens.
 
+### Expert loading after prefill
+
+The IQ3_XXS preset sets `TINTERO_QWEN4_LAZY_AFTER_PREFILL=1`. When the elastic cache grows after prefill and all offloaded experts fit in host RAM, the engine fills the newly available rows as the router requests them. This skips a synchronous copy before the second output token. Startup still loads the saved expert profile. Disk-backed tiers and zero-copy slabs retain their usual behavior. Set the option to `0` to restore eager loading.
+
+On an L4 with 10,600 MiB free, the gap between the first two tokens after an 8,192-token prompt fell from 363 to 224 ms. Throughput over the 128-token answer rose from 85.1 to 91.3 tokens/s. Beyond the first 32 tokens it was 118.3 versus 119.2 tokens/s. These are medians from two runs per setting in ABBA order with the same saved profile, greedy sampling and strict MTP verification. On short text and code prompts with 256-token answers, throughput changed by less than 1%. On-demand loading increased decode misses from 14.61 to 14.89 per token across the mixed workload.
+
+A separate ABBA run used prefix caching, temperature 1, top-k 20, top-p 0.95 and seed 42 without a saved profile. The first 32-token answer after 8K rose from 61.8 to 70.9 tokens/s. Repeating the same prompt with a full prefix hit gave 115.8 and 116.2 tokens/s. Both settings generated identical IDs and matched the counts of proposed and accepted tokens in both runs.
+
 Short prompts can produce different continuations after the parity fixes. With a 14-token prose prompt, the previous cached and fully resident builds diverged at generated token 14. With the fixes, the initial logits matched bit for bit and all 256 greedy tokens agreed between the two memory configurations.
 
 ### Repeated edits to a shared document

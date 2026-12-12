@@ -12787,7 +12787,7 @@ struct GpuModel::Impl {
         if (zero_copy_slabs_ready) {
             fill_free_vram_rows_from_host();
             sync_d_row_of_full();
-        } else {
+        } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
             warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
         }
     }

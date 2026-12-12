@@ -1054,7 +1054,7 @@ def test_verify_decode_math(engine, model, tmp, draft, label):
     return ok
 
 
-def test_mtp_window(engine, model, tmp, chunk, draft, settings=None):
+def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=False):
     """With the experts in the cache, the prompt is read a layer at a time over a window of
     chunks and the MTP block reads the window last. Logits, tokens and every MTP proposal must
     match a prompt read chunk by chunk, cold and from both checkpoints."""
@@ -1065,13 +1065,18 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None):
     env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", "TINTERO_QWEN4_PREFILL_CHUNK": str(c),
            "TINTERO_QWEN4_DRAFT_TRACE": "1", "TINTERO_QWEN4_MTP_STEPS": "2"}
     env.update(settings or {})
+    cases = [(2 * c, "0"), (8 * c, "0")]
+    if check_lazy:
+        cases.append((8 * c, "1"))
     ok = True
     for prefix in ("0", "1"):
         _, chunked = serve_requests(engine, model, lines, tmp,
-                                    dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW="0"), draft)
-        for window in (2 * c, 8 * c):
+                                    dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW="0",
+                                         TINTERO_QWEN4_LAZY_AFTER_PREFILL="0"), draft)
+        for window, lazy in cases:
             _, rows = serve_requests(engine, model, lines, tmp,
-                                     dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW=str(window)), draft)
+                                     dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW=str(window),
+                                          TINTERO_QWEN4_LAZY_AFTER_PREFILL=lazy), draft)
             problems = []
             for i, (a, b) in enumerate(zip(chunked, rows)):
                 for key in ("ids", "logits", "reused", "error", "drafts"):
@@ -1081,7 +1086,7 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None):
                     problems.append(f"request {i}: nothing to compare")
             good = not problems
             ok &= good
-            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, "
+            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, lazy={lazy}, "
                   f"checkpoints {'on' if prefix == '1' else 'off'}" + "".join(f"\n  {p}" for p in problems))
     return ok
 
@@ -1573,7 +1578,7 @@ def main():
         if args.window_residual:
             model, _, draft = build_mini_qwen4(tmp, width=2048)
             settings = {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "32"}
-            sys.exit(0 if test_mtp_window(engine, model, tmp, 40, draft, settings) else 1)
+            sys.exit(0 if test_mtp_window(engine, model, tmp, 40, draft, settings, check_lazy=True) else 1)
         if args.projection:
             sys.exit(0 if test_projection(engine, tmp, args.vision_model) else 1)
         if args.expert_gate_model:
