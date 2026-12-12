@@ -93,6 +93,12 @@ The preset allows up to five MTP guesses per step. In an earlier tuning run befo
 
 On an L4 with 10,600 MiB free, distributing IQ expert work across token tiles raised median prefill throughput from 2,290 to 2,357 tokens/s (+2.9%) on one 8,192-token prompt. Both builds included the same parity fixes. Each ran twice in an A–B–B–A sequence, processing the prompt twice per launch with prefix reuse disabled, a 131,072-token context limit, 1,024-token chunks and an 8,192-token window. A separate greedy check produced bit-identical first logits and the same 64 output tokens. This measures the prefill change on that workload only.
 
+The IQ3_XXS preset groups up to 8,192 tokens for routed experts and processes all 256 experts in one slice. Attention and recurrent layers still process 1,024 tokens at a time. The larger batch adds about 348 MiB of temporary buffers for a full window on SM89. To restore the smaller memory footprint, remove both `TINTERO_QWEN4_WIN_MOE_BM` and `TINTERO_QWEN4_WIN_MOE_SLICE` from the preset.
+
+On an L4 with 10,600 MiB free, the larger expert batch raised median warm prefill throughput from 2,986 to 3,083 tokens/s (+3.24%). Eight processes ran in ABBA then BAAB order. Each read the same 8,192 tokens three times with prefix reuse disabled and strict MTP verification enabled. The last two reads per process counted as warm. Across all reads the medians were 2,968 and 3,062 tokens/s. The initial logits matched byte for byte and all 32 greedy output IDs agreed in separate checks at 5,283, 8,192 and 131,040 input tokens. On the longest input, expert uploads increased from 147 to 153 GiB.
+
+The short 32-token continuations after warm 8K reads ran at 49.39 and 48.98 tokens/s respectively. These timings include expert cache misses after prefill. With prefix reuse and sampling enabled (temperature 1, top-k 20, top-p 0.95, seed 42), both batch sizes also generated identical IDs on an 8K request, an exact repeat and an extension to 131,040 tokens.
+
 Short prompts can produce different continuations after the parity fixes. With a 14-token prose prompt, the previous cached and fully resident builds diverged at generated token 14. With the fixes, the initial logits matched bit for bit and all 256 greedy tokens agreed between the two memory configurations.
 
 ### Repeated edits to a shared document
