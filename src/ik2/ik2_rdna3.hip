@@ -531,20 +531,18 @@ __global__ void rdna3_q8_mv_rows_sep_fdot2(const int8_t* __restrict__ q, const u
     }
 }
 
-// Coalesced small-T planar Q8 matrix product: 1 wave per output row, 128-byte coalesced weight reads,
-// exact FP32 scale & FMA (matches single-token decode numerics) with low VGPR count (~28-38 VGPRs).
-template <int TFixed>
-__global__ void rdna3_q8_mv_rows(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
-                                 const uint16_t* __restrict__ input, float* __restrict__ output, int ld) {
-    constexpr int warps = 4;
-    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+// One wave per output row. Keep the FP32 FMA chain and wave reduction identical
+// for shared inputs and separate sliding Q/K/V inputs.
+template <int TFixed, int Unroll>
+__device__ __forceinline__ void q8_project_row(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales,
+                                               int row, int K, const uint16_t* __restrict__ input,
+                                               float* __restrict__ output, int ld) {
     const int lane = threadIdx.x & 31;
-    if (row >= N) return;
     const uint32_t* qr = (const uint32_t*)(q + (size_t)row * K);
     const uint16_t* dr = scales + (size_t)row * (K >> 5);
     float acc[TFixed] = {};
     const int n_it = K >> 7;
-#pragma unroll 1
+#pragma unroll Unroll
     for (int it = 0; it < n_it; ++it) {
         const int off32 = it * 32 + lane;
         const uint32_t w = qr[off32];
@@ -568,6 +566,29 @@ __global__ void rdna3_q8_mv_rows(const int8_t* __restrict__ q, const uint16_t* _
     }
 }
 
+template <int TFixed>
+__device__ __forceinline__ void q8_project(const int8_t* q, const uint16_t* scales, int row, int K,
+                                           const uint16_t* input, float* output, int ld) {
+#if defined(__gfx1201__)
+    // Inkling verification uses 18 or 24 iterations. Expose three independent
+    // weight and input loads at a time without a remainder loop.
+    if constexpr (TFixed > 1) {
+        if (K == 2304) return q8_project_row<TFixed, 3>(q, scales, row, 2304, input, output, ld);
+        if (K == 3072) return q8_project_row<TFixed, 3>(q, scales, row, 3072, input, output, ld);
+    }
+#endif
+    q8_project_row<TFixed, 1>(q, scales, row, K, input, output, ld);
+}
+
+template <int TFixed>
+__global__ void rdna3_q8_mv_rows(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
+                                 const uint16_t* __restrict__ input, float* __restrict__ output, int ld) {
+    constexpr int warps = 4;
+    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+    if (row >= N) return;
+    q8_project<TFixed>(q, scales, row, K, input, output, ld);
+}
+
 // Fused separate-input sliding QKV/R/G planar Q8 projection: replaces 4 small launches with 1 full-occupancy launch.
 template <int TFixed>
 __global__ void rdna3_q8_mv_rows_sep(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
@@ -575,35 +596,9 @@ __global__ void rdna3_q8_mv_rows_sep(const int8_t* __restrict__ q, const uint16_
                                      const uint16_t* __restrict__ xv, float* __restrict__ output, int ld) {
     constexpr int warps = 4;
     const int row = blockIdx.x * warps + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
     if (row >= N) return;
     const uint16_t* input = (row < HD || row >= HD + 2 * KD) ? xq : (row < HD + KD ? xk : xv);
-    const uint32_t* qr = (const uint32_t*)(q + (size_t)row * K);
-    const uint16_t* dr = scales + (size_t)row * (K >> 5);
-    float acc[TFixed] = {};
-    const int n_it = K >> 7;
-#pragma unroll 1
-    for (int it = 0; it < n_it; ++it) {
-        const int off32 = it * 32 + lane;
-        const uint32_t w = qr[off32];
-        const float dv = (float)__builtin_bit_cast(_Float16, dr[it * 4 + (lane >> 3)]);
-        const float w0 = dv * (float)(int8_t)(w & 0xFFu);
-        const float w1 = dv * (float)(int8_t)((w >> 8) & 0xFFu);
-        const float w2 = dv * (float)(int8_t)((w >> 16) & 0xFFu);
-        const float w3 = dv * (float)(int8_t)(w >> 24);
-        const size_t xoff = (size_t)off32 * 4;
-#pragma unroll
-        for (int t = 0; t < TFixed; ++t) {
-            const uint2 xh = *(const uint2*)(input + (size_t)t * K + xoff);
-            const float2 x01 = h2u_to_f2(xh.x), x23 = h2u_to_f2(xh.y);
-            acc[t] = fmaf(w0, x01.x, fmaf(w1, x01.y, fmaf(w2, x23.x, fmaf(w3, x23.y, acc[t]))));
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < TFixed; ++t) {
-        const float s = wsum32(acc[t]);
-        if (lane == 0) output[(size_t)t * ld + row] = s;
-    }
+    q8_project<TFixed>(q, scales, row, K, input, output, ld);
 }
 
 // Coalesced small-T BF16 matrix product: Y [T][N] (ld) = X [T][K] BF16 . W [N][K]^T BF16, F32 sums.

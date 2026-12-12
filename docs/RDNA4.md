@@ -358,3 +358,45 @@ checks. The grouped test now covers distinct and repeated picks for both weight
 formats at the model dimensions. A separate synthetic comparison over window sizes
 1–8 produced byte-identical hidden and down outputs. HIP syntax checks passed for
 gfx1100, gfx1151 and gfx1200. Only gfx1201 ran on hardware.
+
+### gfx1201 planar Q8 verification
+
+The shared-input and separate-QKV kernels now use the same FP32 row product.
+For gfx1201 with two through eight input tokens, specialize the 2,304 and 3,072
+input dimensions and unroll the 128-element loop by three. The two shapes have
+18 and 24 iterations respectively. This exposes independent loads without a
+tail loop. The per-lane FMA chain, scale conversion and wave reduction are
+unchanged. Single-token products, other shapes and other architectures retain
+the generic loop. The optional FDOT2 path and the presets are unchanged.
+
+Use the grouped verification procedure above with baseline `fdb3a806` and the
+Q8 candidate. We ran fixed mode baseline first, then candidate, reversing the
+order for adaptive mode. Each cell below is the median of three warm passes
+in one process per build and mode on the same R9700.
+
+| Mode | Build | Decode tok/s | Aggregate tok/s | TTFT ms |
+|---|---|---:|---:|---:|
+| Fixed 5 | Baseline | 106.83 | 95.27 | 164.9 |
+| Fixed 5 | Q8 | 109.10 | 97.05 | 166.6 |
+| Adaptive | Baseline | 117.51 | 103.15 | 166.4 |
+| Adaptive | Q8 | 120.84 | 105.31 | 165.8 |
+
+Fixed mode executed 388 verification windows per pass. The median summed verifier
+time fell from 8,330 to 8,135 ms (2.3%). All 3,072 generated token IDs matched.
+Decode medians by pass were 107.04, 106.83 and 106.78 before, then 109.12, 109.10
+and 108.82 after. The small increase in fixed-mode TTFT was included in aggregate
+throughput.
+
+Adaptive decode medians were 117.51, 121.97 and 117.47 before, then 120.12,
+122.97 and 120.84 after. Median decode improved 2.8% and aggregate throughput
+improved 2.1%. Adaptive window counts varied between 241 and 272. Only 3/8,
+5/8 and 3/8 greedy continuations matched across the paired passes. These short
+single-slot runs measure speed, with no conclusion about answer quality,
+multi-slot performance or statistical significance on other workloads.
+
+The HIP test compares widths 2–8 with independent single-token products for both
+input dimensions, both input layouts and a padded output stride. All 28 exact
+checks passed in both the 946-check default and 948-check Prefill runs. A
+separate synthetic comparison with the parent binary also matched byte for byte
+in both run orders. HIP syntax checks passed for gfx1100, gfx1151 and gfx1200.
+Hardware measurements cover gfx1201 only.
