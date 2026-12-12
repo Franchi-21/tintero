@@ -312,13 +312,12 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
-                     low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16):
+                     low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128):
     rng = np.random.default_rng(42)
 
     streams = 4
     ch = width * streams
     rank = 64
-    vocab = 128
     n_layers = 4
     ctx_len = 512
 
@@ -1054,6 +1053,46 @@ def test_verify_decode_math(engine, model, tmp, draft, label):
     return ok
 
 
+def test_draft_vocab(engine, tmp):
+    """Alternate full and limited draft graphs while keeping the same target decoder."""
+    # Keep target tokens below 512 so the prompt controls which draft graph is used.
+    # The independent draft head still has nonzero weights for the full vocabulary.
+    def low_target(tensors):
+        for i, (name, shape, kind, data) in enumerate(tensors):
+            if name == "output.weight":
+                keep = len(data) * 512 // shape[1]
+                tensors[i] = (name, shape, kind, data[:keep] + bytes(len(data) - keep))
+        return tensors
+
+    model, _, draft = build_mini_qwen4(tmp, vocab=4096, transform_tensors=low_target)
+    low = [3, 5, 7, 9] * 8
+    high = low[:-1] + [3000]
+    prompts = [low, high, low, high, [3000] + low, low]
+    lines = ["GEN 16 temperature=0 " + ",".join(map(str, prompt)) for prompt in prompts]
+    env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_SUFFIX_DRAFT": "0"}
+    _, reference = serve_requests(engine, model, lines, tmp, env)
+    env.update(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1",
+               TINTERO_QWEN4_DRAFT_TRACE="1", TINTERO_QWEN4_DRAFT_PROXY="1",
+               TINTERO_QWEN4_DRAFT_PROXY_K="128", TINTERO_QWEN4_MTP_MIN_P="0")
+    _, full = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_DRAFT_VOCAB="0"), draft)
+    _, limited = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_DRAFT_VOCAB="512"), draft)
+    ok = len(reference) == len(full) == len(limited) == len(lines)
+    changed = False
+    for prompt, ref, a, b in zip(prompts, reference, full, limited):
+        ok &= not (ref["error"] or a["error"] or b["error"])
+        ok &= ref["ids"] == a["ids"] == b["ids"] and len(ref["ids"]) == 16
+        ok &= all(token < 512 for token in ref["ids"])
+        ok &= bool(a["drafts"] and b["drafts"])
+        if prompt == high:
+            ok &= a["drafts"] == b["drafts"]
+        else:
+            changed |= a["drafts"] != b["drafts"]
+    ok &= changed
+    print(f"[{'PASS' if ok else 'FAIL'}] MTP draft vocabulary fallback and single-token parity")
+    return ok
+
+
 def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=False):
     """With the experts in the cache, the prompt is read a layer at a time over a window of
     chunks and the MTP block reads the window last. Logits, tokens and every MTP proposal must
@@ -1564,6 +1603,7 @@ def main():
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--draft-vocab", action="store_true", help="check the MTP draft vocabulary limit")
     parser.add_argument("--window-residual", action="store_true",
                         help="check 2048-wide elastic prefill windows against chunked prefill")
     parser.add_argument("--projection", action="store_true", help="check request projection with fixture directions")
@@ -1575,6 +1615,8 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.draft_vocab:
+            sys.exit(0 if test_draft_vocab(engine, tmp) else 1)
         if args.window_residual:
             model, _, draft = build_mini_qwen4(tmp, width=2048)
             settings = {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "32"}
@@ -1591,6 +1633,8 @@ def main():
         dflash = build_mini_dflash2(tmp)
         dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
         all_ok = test_invalid_cache_limit(engine, single)
+        with tempfile.TemporaryDirectory() as vd:
+            all_ok &= test_draft_vocab(engine, Path(vd))
         expected = {}
         for name, split, prompt, gen in CASES:
             model = split1 if split else single

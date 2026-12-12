@@ -11128,7 +11128,9 @@ struct GpuModel::Impl {
     cudaGraphExec_t doorbell_verify_graph[2][kMaxVerifyTokens + 1] = {};
     cudaGraphExec_t slab_decode_graph[2] = {};
     cudaGraphExec_t slab_verify_graph[2][kMaxVerifyTokens + 1] = {};
-    cudaGraphExec_t mtp_graph_exec[kGemvMaxTokens + 1] = {};
+    // A captured graph embeds the number of proxy rows to score.
+    int draft_vocab_limit = 0;
+    cudaGraphExec_t mtp_graph_exec[2][kGemvMaxTokens + 1] = {};
     uint64_t mtp_warm_gen[kGemvMaxTokens + 1] = {};
     struct DraftPick {
         int id;
@@ -12121,6 +12123,15 @@ struct GpuModel::Impl {
             }
         }
 
+        if (verify_decode_math && active_draft_proxy) {
+            if (const char* v = std::getenv("TINTERO_QWEN4_DRAFT_VOCAB")) {
+                char* end = nullptr;
+                const long rows = std::strtol(v, &end, 10);
+                if (*end == 0 && rows > active_draft_proxy->k_cand && rows < active_draft_proxy->vocab)
+                    draft_vocab_limit = static_cast<int>(rows);
+            }
+        }
+
         if (const size_t bytes = w.expert_cache_bytes()) {
             init_expert_cache(bytes);
             // The host picks cache rows between the router and the experts, so a graph only
@@ -12891,8 +12902,10 @@ struct GpuModel::Impl {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
         }
-        for (auto& exec : mtp_graph_exec) {
-            if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+        for (auto& variants : mtp_graph_exec) {
+            for (auto& exec : variants) {
+                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+            }
         }
         for (auto& g : mtp_warm_gen) g = 0;
     }
@@ -18709,8 +18722,8 @@ struct GpuModel::Impl {
     }
 
     // 1-bit/2-bit shortlist + exact rescore argmax (and optional top-1 softmax prob) for MTP speculative draft head.
-    DraftPick run_head_proxy_pick(const HeadProxy& proxy, const TensorView& tv, const float* d_x) {
-        proxy.shortlist_candidates(d_x, stream);
+    DraftPick run_head_proxy_pick(const HeadProxy& proxy, const TensorView& tv, const float* d_x, int limit) {
+        proxy.shortlist_candidates(d_x, stream, limit);
         dispatch_quant(tv.type, [&](auto tag) {
             head_exact_candidates_kernel<decltype(tag)::value><<<(proxy.k_cand + 3) / 4, dim3(32, 4), 0, stream>>>(
                 tv.data, tv.row_bytes, d_x, proxy.d_cand_ids, proxy.d_aux, proxy.k_cand, tv.width, proxy.d_cand_scores);
@@ -19607,7 +19620,7 @@ struct GpuModel::Impl {
     // One pass of the MTP block over M tokens at positions start_pos.., reading d_mtp_h.
     // Returns {id, prob} for the token it predicts after the last one, or {-1, 0} when want_draft is false.
     // When save_chain_h is true, saves the last token's MTP residual into d_mtp_chain_h for chained drafting.
-    DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false) {
+    DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false, int limit = 0) {
         const int ch = streams * width;
         const bool mtp_is_resident = (layers[n_layers].slot_of() == nullptr);
         const bool can_mtp_graph = want_draft && (M >= 1 && M <= kGemvMaxTokens) &&
@@ -19631,7 +19644,7 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload MTP round_seq");
             }
             d_pos_dirty = true;
-            launch_graph(mtp_graph_exec[M], [&] {
+            launch_graph(mtp_graph_exec[limit > 0][M], [&] {
                 launch_embed_broadcast(mtp_token_embd, d_tokens.as<int>(), d_residual.as<float>(), M);
                 mtp_input_kernel<<<dim3(streams, M), 256, 0, stream>>>(
                     d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
@@ -19666,7 +19679,7 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_mtp_chain_h.ptr, d_residual.ptr,
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "save MTP graph chain residual");
                 run_mixer_read(mtp_head, 1);
-                active_draft_proxy->shortlist_candidates(d_hidden.as<float>(), stream);
+                active_draft_proxy->shortlist_candidates(d_hidden.as<float>(), stream, limit);
                 dispatch_quant(mtp_output.type, [&](auto tag) {
                     head_exact_candidates_kernel<decltype(tag)::value><<<(active_draft_proxy->k_cand + 3) / 4, dim3(32, 4), 0, stream>>>(
                         mtp_output.data, mtp_output.row_bytes, d_hidden.as<float>(), active_draft_proxy->d_cand_ids,
@@ -19731,7 +19744,7 @@ struct GpuModel::Impl {
         run_mixer_read(mtp_head, 1);
         DraftPick pick{-1, 1.0f};
         if (active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu) {
-            pick = run_head_proxy_pick(*active_draft_proxy, mtp_output, d_hidden.as<float>());
+            pick = run_head_proxy_pick(*active_draft_proxy, mtp_output, d_hidden.as<float>(), limit);
         } else {
             launch_linear(cublas, mtp_output, d_hidden.as<float>(), d_logits.as<float>(), 1, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
             argmax_kernel<<<1, 1024, 0, stream>>>(d_logits.as<float>(), vocab, d_draft_id.as<int>());
@@ -19749,7 +19762,7 @@ struct GpuModel::Impl {
     // Propose up to `count` (1..kMaxMtpSteps) speculative tokens after `token`, chaining the
     // MTP block's own residual for steps j >= 1 (gated by mtp_min_p) and restoring its pool_sum
     // afterwards so the next real backlog pass overwrites speculative positions cleanly.
-    std::vector<int> draft_multi(int token, int count) {
+    std::vector<int> draft_multi(int token, int count, int limit = 0) {
         count = std::clamp(count, 1, kMaxMtpSteps);
         enter_decode_mode();
         ensure_kv_capacity(std::min(max_ctx, pos + count + 1));
@@ -19766,7 +19779,7 @@ struct GpuModel::Impl {
         const bool will_chain = (count > 1 && pos + 1 < max_ctx);
         std::vector<int> drafts;
         drafts.reserve(count);
-        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), true, will_chain);
+        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), true, will_chain, limit);
         drafts.push_back(first.id);
 
         if (will_chain && first.id >= 0 && first.id < vocab && (mtp_min_p <= 0.0f || first.prob >= mtp_min_p)) {
@@ -19783,7 +19796,7 @@ struct GpuModel::Impl {
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
                            "load MTP chain residual");
                 const bool more = (j + 1 < count && pos + j + 1 < max_ctx);
-                const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, true, more);
+                const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, true, more, limit);
                 if (nxt.id < 0 || nxt.id >= vocab) break;
                 if (mtp_min_p > 0.0f && nxt.prob < mtp_min_p) break;
                 drafts.push_back(nxt.id);
@@ -20411,7 +20424,10 @@ int GpuModel::draft_max_tokens() const {
 }
 int GpuModel::draft_steps() const { return impl_->has_mtp ? impl_->mtp_steps : 0; }
 int GpuModel::draft(int token) { return impl_->draft(token); }
-std::vector<int> GpuModel::draft_multi(int token, int count) { return impl_->draft_multi(token, count); }
+int GpuModel::draft_vocab_limit() const { return impl_->draft_vocab_limit; }
+std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab) {
+    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0);
+}
 DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {
     return impl_->draft_block(token, max_draft, temperature, uniforms);
 }

@@ -193,6 +193,14 @@ On the same two short prompts, five-step MTP with this option matched all 256 ID
 
 The default MTP prose run generated a different continuation. The opt-in mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
 
+#### Limiting the MTP draft vocabulary
+
+For an experimental speedup with strict verification, set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` and `TINTERO_QWEN4_DRAFT_VOCAB=90112`. The MTP proxy then searches IDs 0 through 90,111 while the last 32 prompt and generated tokens are in that range. A higher ID restores the full search for the next 32 positions. The target still verifies each proposal with the original vocabulary. The search limit can change draft probabilities, acceptance and the number of verification rounds. Check performance on your own languages and tokenizer before enabling it.
+
+On an L4 with 10,600 MiB free, Q8 KV and five MTP steps, median warm throughput rose from 129.9 to 135.0 tokens/s for code and from 107.5 to 111.7 for English prose. Eight processes ran in ABBA then BAAB order. Each generated 256 tokens for each prompt three times with prefix reuse disabled. The last two pairs counted as warm. All 48 answers matched the saved single-token reference IDs.
+
+Across nine additional prompts, four greedy runs per prompt reduced total decode time by 1.0%. The Spanish and Chinese prompts showed no gain. All 36 greedy outputs and 18 sampled outputs (temperature 1, top-k 20, top-p 0.95, seed 42) matched single-token decoding over 128 tokens. The sampled runs had inconsistent verification times, so they only establish parity.
+
 #### External drafter on the mixed IQ3_XXS checkpoint
 
 One L4 run with 10,600 MiB free compared the embedded MTP head against Q8_0 DFlash2. Each process generated 256 tokens for code and prose twice. The table shows the second request per prompt in tokens/s, with Q8 KV, a 131,072-token context limit, prefix reuse off and suffix drafting off.
@@ -295,6 +303,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Set to 1 to use single-token arithmetic for dense projections, routed experts and split-KV attention during single-request MTP or DFlash2 verification with up to seven draft tokens per block. Slower, useful for greedy parity checks. Default 0. Leaves prefill, the draft head, larger verification blocks and batched verification unchanged. |
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
 | `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). |
+| `TINTERO_QWEN4_DRAFT_VOCAB` | Experimental MTP search limit. Requires the draft proxy and `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`. Set above the shortlist size and below the vocabulary size. Default 0 searches the full vocabulary. |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |

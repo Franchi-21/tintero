@@ -575,6 +575,17 @@ struct Session {
         const bool drafting = gpu_model && gpu_model->has_draft() && !has_images;
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
+        // Use the full draft vocabulary while any of the last 32 input or emitted IDs
+        // is outside the configured range. Target verification is unchanged.
+        const int draft_limit = draft_steps ? gpu_model->draft_vocab_limit() : 0;
+        constexpr size_t lookback = 32;
+        size_t full_vocab_until = 0;
+        if (draft_limit) {
+            const size_t start = req.prompt.size() - std::min(req.prompt.size(), lookback);
+            for (size_t i = start; i < req.prompt.size(); ++i) {
+                if (req.prompt[i] >= draft_limit) full_vocab_until = i + 1 + lookback;
+            }
+        }
         const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
         const bool use_suffix = drafting && !dflash_drafting && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT") &&
                                 static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
@@ -644,6 +655,7 @@ struct Session {
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
             out.push_back(id);
+            if (draft_limit && id >= draft_limit) full_vocab_until = req.prompt.size() + out.size() + lookback;
             if (use_suffix) suffix.append(id);
             if (stream) {
                 write_line("T", rid, "%d", id);
@@ -825,7 +837,8 @@ struct Session {
             const int want_total = std::min(max_ctx_drafts, max_lim_drafts);
             const int want_mtp = std::min(draft_steps, want_total);
             const auto t_d0 = Clock::now();
-            const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_mtp));
+            const bool limit_vocab = draft_limit && read + 1 >= full_vocab_until;
+            const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_mtp), limit_vocab);
             const auto t_d1 = Clock::now();
             int batch[kMaxVerifyTokens];
             batch[0] = id;

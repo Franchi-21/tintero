@@ -88,7 +88,8 @@ public:
     int draft_max_tokens() const;
     int draft_steps() const;
     int draft(int token);
-    std::vector<int> draft_multi(int token, int count);
+    int draft_vocab_limit() const;
+    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);
