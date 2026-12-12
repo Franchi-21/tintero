@@ -1,6 +1,7 @@
 #include "ik2_kernel_common.cuh"
 #include "ik2_cuda_mma.cuh"
 #include "ik2_iq_tables.h"
+#include <type_traits>
 
 namespace ik2::k {
 namespace {
@@ -1698,6 +1699,15 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
                 acc[t] += scale * (dot_u32_f4(lo, xl) + dot_u32_f4(hi, xh));
             }
         }
+#ifdef STRATA_USE_HIP
+        // Match row_dot_pair's cancellation guard for gate/up projections.
+        // Grouped inputs are contiguous, unlike the padded single-token tile.
+        if constexpr (std::is_same_v<X, float>) {
+            for (int t = 0; t < n; ++t)
+                out[t] = rdna3_iq4nl_gate_sum<false>(acc[t], w, xs[t], K);
+            return;
+        }
+#endif
     } else
     if (type == kNVFP4) {
         const int nsub = K / 16;

@@ -3023,7 +3023,6 @@ int main(int argc, char** argv) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;
             int n = 0;
-#ifndef STRATA_USE_HIP
             bool use_fast_load = false;
             constexpr size_t kStageBytes = 64ULL << 20;
             uint8_t* stage[2] = {};
@@ -3032,7 +3031,13 @@ int main(int argc, char** argv) {
             int stage_idx = 0;
             const int pack_threads = std::max(1, std::min(threads > 0 ? threads : 8, 12));
             const char* fast_load = getenv("IK2_FAST_LOAD");
-            if (host_mmap && EC.tp < 0 && (!fast_load || atoi(fast_load) != 0)) {
+#ifdef STRATA_USE_HIP
+            // Opt in on low-RAM hosts to avoid DMA directly from file-backed pages.
+            const bool stage_mmap = fast_load && atoi(fast_load) != 0;
+#else
+            const bool stage_mmap = !fast_load || atoi(fast_load) != 0;
+#endif
+            if (host_mmap && EC.tp < 0 && stage_mmap) {
                 if (cudaHostAlloc(&stage[0], kStageBytes, cudaHostAllocDefault) == cudaSuccess &&
                     cudaHostAlloc(&stage[1], kStageBytes, cudaHostAllocDefault) == cudaSuccess) {
                     CU(cudaEventCreateWithFlags(&stage_done[0], cudaEventDisableTiming));
@@ -3112,12 +3117,6 @@ int main(int argc, char** argv) {
                 CU(cudaFreeHost(stage[0]));
                 CU(cudaFreeHost(stage[1]));
             }
-#else
-            for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e)
-                    if (!EC.has(l, e)) EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true), ++n;
-            CU(cudaStreamSynchronize(g_cs));
-#endif
             ++EC.tick;
             for (int l = 0; l < c.n_layer; ++l) {
                 Layer& Ly = M.L[l];

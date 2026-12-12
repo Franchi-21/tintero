@@ -105,7 +105,7 @@ cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-ik2 --target tintero -j4
 ```
 
-For the **Radeon AI PRO R9700** (RDNA 4, `gfx1201`), follow the [experimental Linux build and hardware checks](docs/HIP-PORT.md#radeon-ai-pro-r9700). Hardware validation is pending.
+For the **Radeon AI PRO R9700** (RDNA 4, `gfx1201`), see the [Linux build, hardware checks and experimental preset](docs/HIP-PORT.md#radeon-ai-pro-r9700).
 
 NVIDIA CUDA (`sm_80+` — RTX 30/40/50 series, A100, H100, DGX Spark):
 

@@ -12,7 +12,7 @@ Both the HIP and CUDA builds read the same GGUF text weights. The FP8 profile st
 
 ## Radeon AI PRO R9700
 
-Experimental Linux support targets `gfx1201` with ROCm 7.2. Device correctness, memory usage and throughput still need measurement. The default CMake targets remain RDNA 3 and 3.5. Use the following commands from the repository root with the ROCm development packages installed.
+The R9700 uses `gfx1201`. The engine cross-compiled with ROCm 7.2. On Ubuntu 24.04 with ROCm Core 10.0.0 and HIP 7.15, the R9700 passed the kernel suite, indexed verification, grouped MoE, DFlash2 and Qwen4 MMA and low-bit tests. The default CMake targets remain RDNA 3 and 3.5. Use the following commands from the repository root with the ROCm development packages installed.
 
 ```sh
 export ROCM=/opt/rocm
@@ -28,7 +28,7 @@ On the R9700 host, check the device and run the numerical tests before loading a
 
 ```sh
 rocminfo | grep gfx1201
-ctest --test-dir build-ik2 --output-on-failure -R '^ik2_(kernels|dflash2)_test$'
+ctest --test-dir build-ik2 --output-on-failure -R '^ik2_(kernels_test|dflash2_test|indexed_verify|batch_group_moe)$'
 TINTERO_HIP_ARCH=gfx1201 tools/gpu_smoke.sh hip models/Inkling-2-Mini-IQ4_NL.gguf ~/.local/state/tintero-r9700
 ```
 
@@ -41,10 +41,14 @@ ctest --test-dir build-ik2 --output-on-failure -R '^qwen4_(mma_emulation|iq_lowb
 
 With the Inkling GGUF and exported tokenizer in place, start with 32,768 positions, FP8 KV and optional WMMA paths disabled. For a locally built HIP container, set `TINTERO_CONFIG=docs/inkling2-mini/ik2-mini-gfx1201.json`.
 
+On a system with integrated graphics, use `rocminfo` to find the R9700 UUID and set `ROCR_VISIBLE_DEVICES` to that UUID before running tests or starting the server. The preset uses `IK2_HOST=mmap` and `IK2_FAST_LOAD=1` to stage expert weights through two 64 MiB pinned buffers during startup. This bounds the staging memory on hosts with less RAM than the GGUF. HIP falls back to direct copies if either buffer allocation fails.
+
 ```sh
 python3 serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini-gfx1201.json \
   --host 127.0.0.1 --port 18085
 ```
+
+On a Ryzen 3 2200G host with 5.7 GiB of usable RAM and a SATA HDD, the preset loaded the stock IQ4_NL GGUF in 211 seconds. All 3,072 experts stayed on the R9700, with 14,416 MiB of VRAM free before graph capture. The native engine returned `152717,13` for the greedy smoke prompt both before and after a 512-token request. These checks cover a single stream and short prompts. Full-context stability and tuned throughput remain untested.
 
 For performance tests, enable `IK2_PREFILL_WMMA`, `IK2_DENSE_WMMA` and `IK2_FLASH` one at a time in a copy of the preset. Compare greedy output and timing with the initial run. The [RDNA 4 WMMA layout](https://gpuopen.com/learn/using_matrix_core_amd_rdna4/) uses eight consecutive elements per lane. The HIP adapter permutes input rows to preserve the even/odd accumulator order used by the existing kernels.
 
