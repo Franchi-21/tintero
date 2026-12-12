@@ -669,7 +669,14 @@ struct Weights::Impl {
         // Check whether routed experts will overflow VRAM into the expert cache.
         size_t cache_limit = std::numeric_limits<size_t>::max();
         if (const char* mib = std::getenv("TINTERO_QWEN4_EXPERT_CACHE_MIB")) {
-            cache_limit = static_cast<size_t>(std::strtod(mib, nullptr) * double(1 << 20));
+            char* end = nullptr;
+            const double bytes = std::strtod(mib, &end) * double(1 << 20);
+            if (end == mib || *end != '\0' || !std::isfinite(bytes) || bytes < 1 ||
+                bytes >= static_cast<double>(std::numeric_limits<size_t>::max())) {
+                throw std::runtime_error("TINTERO_QWEN4_EXPERT_CACHE_MIB must be positive and in range. "
+                                         "Unset it for automatic sizing.");
+            }
+            cache_limit = static_cast<size_t>(bytes);
         }
         const size_t approx_after_dense = budget > total_dense_bytes ? (budget - total_dense_bytes) : 0;
         const size_t approx_resident_budget = approx_after_dense > resident_extra ? (approx_after_dense - resident_extra) : 0;
@@ -728,6 +735,7 @@ struct Weights::Impl {
             }
         } else {
             expert_cache = std::min(budget, cache_limit);
+            if (!expert_cache) throw std::runtime_error("Qwen4: no VRAM left for offloaded experts");
             budget -= expert_cache;
         }
 

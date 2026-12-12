@@ -809,6 +809,20 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     return ids, logits, res.stdout, res.stderr
 
 
+def test_invalid_cache_limit(engine, model):
+    key = "TINTERO_QWEN4_EXPERT_CACHE_MIB"
+    env = dict(os.environ, TINTERO_QWEN4_CPU_REF="0")
+    for value in ("0", "-1", "nan", "4invalid", "1e99"):
+        env[key] = value
+        result = subprocess.run([str(engine), "--model", str(model), "--max-context", "320", "--serve"],
+                                input="", capture_output=True, text=True, env=env, timeout=30)
+        if result.returncode <= 0 or key not in result.stderr or "READY" in result.stdout:
+            print(f"[FAIL] invalid expert cache limit {value!r}", result.stderr)
+            return False
+    print("[PASS] invalid expert cache limits rejected before READY")
+    return True
+
+
 def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, expected1: list, expected2: list):
     """Test two consecutive GEN calls over --serve (verifies reset() + CUDA Graph reuse!)."""
     env = os.environ.copy()
@@ -1496,7 +1510,7 @@ def main():
     parser.add_argument("--expert-gate-model", type=Path,
                         help="stock Qwen4 UD-Q4_K_XL GGUF for the routed gate/up input-sharing check")
     args = parser.parse_args()
-    engine = args.engine
+    engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         if args.projection:
@@ -1510,7 +1524,7 @@ def main():
         single, split1, draft = build_mini_qwen4(tmp)
         dflash = build_mini_dflash2(tmp)
         dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
-        all_ok = True
+        all_ok = test_invalid_cache_limit(engine, single)
         expected = {}
         for name, split, prompt, gen in CASES:
             model = split1 if split else single
