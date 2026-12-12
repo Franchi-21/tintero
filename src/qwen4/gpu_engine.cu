@@ -11722,11 +11722,12 @@ struct GpuModel::Impl {
             if (env_flag_default_on("TINTERO_QWEN4_SUFFIX_SNAPS") && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT")) {
                 int max_extra = 2;
                 if (const char* v = std::getenv("TINTERO_QWEN4_SUFFIX_MAX_EXTRA"); v && *v) {
-                    max_extra = std::clamp(std::atoi(v), 1, kMaxMtpSteps - 1);
+                    const int limit = is_sm89() && !verify_decode_math ? kMaxVerifyTokens - 1 : kMaxMtpSteps;
+                    max_extra = std::clamp(std::atoi(v), 1, limit - 1);
                 }
                 suffix_snaps = 1 + max_extra;
             }
-            mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxMtpSteps);
+            mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxVerifyTokens - 1);
         }
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
@@ -13495,7 +13496,23 @@ struct GpuModel::Impl {
         return d_dequant_ws.ptr;
     }
 
+    bool wide_verify(int M) const {
+        return verifying && has_mtp && !verify_from_batch && verify_snap_slots > kMaxMtpSteps &&
+               M > kGemvMaxTokens && M <= kMaxVerifyTokens;
+    }
+
     void dense_base_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
+        if (wide_verify(M) && tv.on_gpu) {
+            // Keep both groups on multi-row GEMV even for nine rows (4 + 5).
+            const int first = M / 2;
+            for (int off : {0, first}) {
+                const int rows = off ? M - first : first;
+                launch_linear(cublas, tv, d_x + off * tv.width, d_y + off * tv.rows, rows,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(rows), cc_major,
+                              &d_small_q8, &d_small_ds, is_sm89());
+            }
+            return;
+        }
         const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
         if (exact_rows && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu) {
 #ifndef STRATA_USE_HIP
@@ -14159,7 +14176,7 @@ struct GpuModel::Impl {
             const int K = L.idx_q_proj.width;
             const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
             // Match eager verification when the index query uses Q8 activations.
-            if (M <= kGemvMaxTokens && tensor_cores && cc_major >= 8 && L.idx_q_proj.type == QUANT_Q8_0 &&
+            if ((M <= kGemvMaxTokens || wide_verify(M)) && tensor_cores && cc_major >= 8 && L.idx_q_proj.type == QUANT_Q8_0 &&
                 K % 256 == 0 && L.idx_q_proj.on_gpu) {
                 if (qs == stream) dense_linear(L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M);
                 else launch_hidden_proj_on_qs(L.idx_q_proj, d_idx_q.as<float>());
@@ -14373,7 +14390,7 @@ struct GpuModel::Impl {
         }
 
         if (use_splitkv) {
-            const int n_splits = exact_rows ? kAttnSplitKVMax : (M >= 2 && M <= kGemvMaxTokens)
+            const int n_splits = exact_rows ? kAttnSplitKVMax : (M >= 2 && (M <= kGemvMaxTokens || wide_verify(M)))
                 ? std::clamp(96 / (2 * attn_kv_heads), 1, kAttnSplitKVMax)
                 : std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
             const size_t slots = rows * size_t(n_splits);
@@ -14895,8 +14912,9 @@ struct GpuModel::Impl {
                    ((reinterpret_cast<uintptr_t>(L.gate_shexp.data) & 3) == 0) &&
                    ((reinterpret_cast<uintptr_t>(L.up_shexp.data) & 3) == 0)) {
             ensure_hidden_q8(M);
-            for (int off = 0; off < M; off += kGemvMaxTokens) {
-                const int cnt = std::min(kGemvMaxTokens, M - off);
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
                 if (cnt >= 2) {
                     with_exact_token_count_2_8(cnt, [&](auto nt) {
                         shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
@@ -14922,8 +14940,9 @@ struct GpuModel::Impl {
         if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
             !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
-            for (int off = 0; off < M; off += kGemvMaxTokens) {
-                const int cnt = std::min(kGemvMaxTokens, M - off);
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
                 if (cnt >= 2) {
                     with_exact_token_count_2_8(cnt, [&](auto nt) {
                         shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
@@ -20533,6 +20552,7 @@ bool GpuModel::has_dflash() const { return impl_->has_dflash; }
 int GpuModel::draft_max_tokens() const {
     return impl_->has_dflash ? impl_->df_max_n : (impl_->has_mtp ? impl_->mtp_steps : 0);
 }
+int GpuModel::suffix_limit() const { return std::max(kMaxMtpSteps, impl_->verify_snap_slots); }
 int GpuModel::draft_steps() const { return impl_->has_mtp ? impl_->mtp_steps : 0; }
 int GpuModel::draft(int token) { return impl_->draft(token); }
 int GpuModel::draft_vocab_limit() const { return impl_->draft_vocab_limit; }

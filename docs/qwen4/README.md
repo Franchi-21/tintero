@@ -259,6 +259,26 @@ The IQ3_XXS preset enables `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUF
 
 In an ABBA comparison on an L4 with 10,600 MiB free, the sampled 8K Python edit rose from 152 to 179 decode tokens/s on a repeated prompt. After changing one token in the last block, the engine reused 7,168 tokens and decode rose from 141 to 173 tokens/s. Total latency for that request fell from 1.75 to 1.59 seconds. Short Python and Rust completions changed by less than 1%. The comparison used 128 output tokens, seed 42, Q8 verification and the previous suffix policy as the control.
 
+For edits that copy most of the input, try `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=14` to allow up to 15 proposals. Restore `6` for the IQ3_XXS preset. This option requires a single text request on SM 8.9 with fast MTP verification and suffix snapshots enabled. MTP still chains at most seven steps. Wider verification uses two groups of at most eight rows for dense projections. Each group has at least two rows so it uses multi-row arithmetic. The engine reserves more rollback storage at startup, which can reduce expert cache capacity even when no suffix matches.
+
+```sh
+for cap in 7 15; do
+    python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --prefix --suffix-first --suffix-cap "$cap" --edit-tokens 8192 --length 256
+done
+```
+
+The benchmark checks the engine's reported capacity before timing MTP. The cap bounds proposals on a match. To inspect actual accepted lengths, enable `TINTERO_QWEN4_SPEC_STATS=1` and read the acceptance histogram on stderr.
+
+With 10,600 MiB free on an L4, the higher cap reduced the expert cache from 5,785 to 5,728 entries. The table shows repeated-prompt decode rates with temperature 1, top-k 20, top-p 0.95 and Q8 KV. Each rate divides all decoded tokens after the first token of each response by total decode time.
+
+| Task | Input tokens | Output tokens | Cap 7 (tok/s) | Cap 15 (tok/s) |
+|---|---:|---:|---:|---:|
+| Python edit | 8,192 | 256 | 183.27 | 206.01 |
+| Coding chat with tool output | 32,768 | 366 or 466 | 125.39 | 120.68 |
+| Coding chat with tool output | 130,304 | 768 | 104.97 | 104.62 |
+
+The edit ran in ABBA order with seeds 42 and 73. The chat measurements used one process per cap, both seeds at 32K and only seed 42 at 130,304. Across cold and repeated requests including greedy edits, all 26 speculative responses matched serial Q8 verification. The IQ3_XXS preset keeps the cap at seven.
+
 Use `--agent-tokens` for a synthetic coding conversation rendered by the model's chat template. It contains a tool call, test logs, Python source and an open `<think>` block. The requested length includes the entire input. Use `--prefix` with one prompt and two repeats to measure cold and repeated requests. Check `reused` and `first_mismatch` in the JSON output. Compare the earlier strategy (`--suffix-after`) with the IQ3_XXS preset (`--suffix-first`). Omitting both options disables suffix proposals.
 
 ```sh
@@ -434,7 +454,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Set to 1 to use single-token arithmetic for dense projections, routed experts and split-KV attention during single-request MTP or DFlash2 verification with up to seven draft tokens per block. Slower, useful for greedy parity checks. Default 0. Leaves prefill, the draft head, larger verification blocks and batched verification unchanged. |
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
 | `TINTERO_QWEN4_SUFFIX_FIRST` | Search for a direct continuation before chaining MTP (default 0). Requires suffix drafting, a prompt of at least `TINTERO_QWEN4_SUFFIX_MIN_PROMPT` tokens (default 256) and a match of at least `TINTERO_QWEN4_SUFFIX_MIN_DIRECT` tokens (default 7, below 4 disables direct matches). The proposal budget is the larger of MTP steps and 1 + suffix max extra, capped at 7. |
-| `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). |
+| `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). Single-request fast MTP on SM 8.9 with suffix snapshots supports up to 14 extra tokens. |
 | `TINTERO_QWEN4_DRAFT_VOCAB` | Experimental MTP search limit. Requires the draft proxy and `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`. Set above the shortlist size and below the vocabulary size. Default 0 searches the full vocabulary. |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |

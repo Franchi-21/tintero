@@ -206,7 +206,7 @@ struct Request {
 };
 
 constexpr int kMaxVerifyTokens = 16;
-constexpr int kMaxMtpDrafts = 7;
+constexpr int kMaxMtpDrafts = kMaxVerifyTokens - 1;
 
 struct BatchYield {
     enum class Kind { Prefill, Decode, Verify };
@@ -396,8 +396,9 @@ struct Session {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d\n",
-                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context);
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d suffix_limit=%d\n",
+                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
+                    is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
         std::putchar('\n');
@@ -606,7 +607,8 @@ struct Session {
                                 static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
         const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
         const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
-        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, kMaxMtpDrafts - 1);
+        const int suffix_limit = use_suffix && fast_verify && rid.empty() ? gpu_model->suffix_limit() : 7;
+        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, suffix_limit - 1);
         const bool suffix_first = use_suffix && suffix_min_direct >= 4 && env_flag("TINTERO_QWEN4_SUFFIX_FIRST");
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
@@ -949,7 +951,7 @@ struct Session {
             gpu_model->keep(1 + acc);
             const auto t_k1 = Clock::now();
             ++spec_rounds;
-            if (acc < 8) ++acc_hist[acc];
+            if (acc < kMaxVerifyTokens) ++acc_hist[acc];
             const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
             const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
             spec_draft_ms += draft_ms;
@@ -968,7 +970,7 @@ struct Session {
             std::fflush(stderr);
         }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
-            const int hist_n = std::clamp(dflash_drafting ? (gpu_model->draft_max_tokens() + 1) : 8, 8, kMaxDflashVerify);
+            const int hist_n = std::clamp(dflash_drafting ? (gpu_model->draft_max_tokens() + 1) : suffix_max_extra + 2, 8, kMaxDflashVerify);
             std::fprintf(stderr,
                          "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
                          "t_draft_ms=%.3f t_verify_ms=%.3f t_keep_ms=%.3f hist=",

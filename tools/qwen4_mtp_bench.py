@@ -53,8 +53,9 @@ def run(args, prompts, steps, threshold, reference):
                TINTERO_QWEN4_PREFIX=str(int(args.prefix)), TINTERO_QWEN4_SUFFIX_DRAFT=str(int(args.suffix_first or args.suffix_after)),
                TINTERO_QWEN4_SUFFIX_FIRST=str(int(args.suffix_first)),
                TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1")
+    suffix_cap = getattr(args, "suffix_cap", None) or 7
     if args.suffix_first:
-        env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = "6"
+        env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = str(suffix_cap - 1)
     elif args.suffix_after:
         env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = "2"
     cmd = [str(args.engine.resolve()), "--model", str(args.model), "--max-context", str(args.context), "--serve"]
@@ -75,6 +76,9 @@ def run(args, prompts, steps, threshold, reference):
                 raise RuntimeError("engine exited before READY")
             if steps and info.get(mode) != "1":
                 raise RuntimeError(f"requested {mode} head is inactive")
+            limit = int(info.get("suffix_limit", 7))
+            if steps and args.suffix_first and limit < suffix_cap:
+                raise RuntimeError(f"requested {suffix_cap} suffix proposals, engine supports {limit}")
             for rep in range(args.repeat):
                 for name, prompt in prompts.items():
                     result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix)
@@ -87,6 +91,8 @@ def run(args, prompts, steps, threshold, reference):
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
                                           serial_verify=args.serial_verify, sampled=args.sampled, seed=args.seed,
                                           suffix_first=args.suffix_first, suffix_after=args.suffix_after,
+                                          suffix_cap=suffix_cap if args.suffix_first else None,
+                                          suffix_limit=limit if mode == "mtp" and args.suffix_first else None,
                                           prompt_tokens=prompt.count(",") + 1,
                                           total_ms=result["prompt_ms"] + result["decode_ms"],
                                           min_p=threshold if mode == "mtp" else None,
@@ -245,7 +251,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     suffix = parser.add_mutually_exclusive_group()
     suffix.add_argument("--suffix-after", action="store_true", help="extend one MTP proposal with up to two suffix tokens")
-    suffix.add_argument("--suffix-first", action="store_true", help="try up to seven matches before chaining MTP")
+    suffix.add_argument("--suffix-first", action="store_true", help="try suffix matches before chaining MTP")
+    parser.add_argument("--suffix-cap", type=int, choices=range(7, 16),
+                        help="maximum suffix proposals with --suffix-first (default 7)")
     parser.add_argument("--prefix", action="store_true", help="enable prompt caching and report reused tokens")
     parser.add_argument("--code-suite", action="store_true", help="include four code completions and two coding chats")
     parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
@@ -257,6 +265,8 @@ def main():
         parser.error("provide a prompt file, --code-suite, --edit-tokens or --agent-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
         parser.error("edit prompt and output must fit the context")
+    if args.suffix_cap is not None and not args.suffix_first:
+        parser.error("--suffix-cap requires --suffix-first")
     if (args.suffix_first or args.suffix_after) and args.dflash:
         parser.error("suffix drafting requires embedded MTP")
     if args.length < 3 or args.repeat < 1 or any(not 0 <= p <= 1 for p in args.min_p):

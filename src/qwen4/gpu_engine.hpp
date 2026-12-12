@@ -104,6 +104,7 @@ public:
     bool has_dflash() const;
     int draft_max_tokens() const;
     int draft_steps() const;
+    int suffix_limit() const;
     int draft(int token);
     int draft_vocab_limit() const;
     std::vector<int> draft_multi(int token, int count, bool limit_vocab = false);
