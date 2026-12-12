@@ -1,7 +1,8 @@
+#include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
 #include "dflash2.cuh"
-#include "draft_vocab.hpp"
+#include "doorbell.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
@@ -35,6 +36,7 @@
 #include <utility>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,9 +56,6 @@ constexpr int kMaxPrefillWindow = 32768;
 constexpr int kDefaultPrefillWindow = 8192;
 // Maximum tokens per thread in register-resident multi-token GEMV kernels (no register spilling).
 constexpr int kGemvMaxTokens = 8;
-// Maximum tokens in a single verify() block (supports DFlash2 block_size up to 16) and decode/verify graphs.
-constexpr int kMaxVerifyTokens = 16;
-constexpr int kMaxTopExperts = 16;
 constexpr int kMaxMtpSteps = kGemvMaxTokens - 1;
 
 enum class KvMode : int {
@@ -551,6 +550,13 @@ private:
     bool stop_ = false;
 };
 
+struct GpuAllocationFailure : std::runtime_error {
+    explicit GpuAllocationFailure(size_t n)
+        : std::runtime_error(std::string("Qwen4 GPU: cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation)),
+          requested(n) {}
+    size_t requested;
+};
+
 struct GpuBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
@@ -580,7 +586,9 @@ struct GpuBuf {
         if (n == 0) return;
         if (n <= bytes) return;
         free();
-        check_cuda(cudaMalloc(&ptr, n), "cudaMalloc");
+        const auto status = cudaMalloc(&ptr, n);
+        if (status == cudaErrorMemoryAllocation) throw GpuAllocationFailure(n);
+        check_cuda(status, "cudaMalloc");
         bytes = n;
     }
     void zero(cudaStream_t s = nullptr) {
@@ -593,10 +601,7 @@ struct GpuBuf {
 // Device math & quantized dot product primitives
 // ---------------------------------------------------------------------------
 
-__device__ __constant__ int8_t kIQ4NLValues[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10,
-       1,   13,  25,  38,  53,  69,  89, 113
-};
+using iq_lowbit::kIQ4NLValues;
 
 __device__ const uint32_t kIQ3XXSGrid[256] = {IK2_IQ3XXS_GRID};
 
@@ -837,6 +842,13 @@ __device__ __forceinline__ float dot_quant_row_bytewise(const uint8_t* __restric
         }
     }
     return warp_reduce_sum(sum);
+}
+
+__device__ __forceinline__ float packed_dot4(uint32_t w, float4 x, float acc = 0.0f) {
+    acc = fmaf(float(int8_t(w)), x.x, acc);
+    acc = fmaf(float(int8_t(w >> 8)), x.y, acc);
+    acc = fmaf(float(int8_t(w >> 16)), x.z, acc);
+    return fmaf(float(int8_t(w >> 24)), x.w, acc);
 }
 
 // The dot products of one weight row with NT activation vectors, reading the row once.
@@ -1129,22 +1141,16 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             const float dl = d * static_cast<float>(ls - 32);
             const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 8 + 16 * ib + at);
             const uint32_t q = uint32_t(q16[0]) | (uint32_t(q16[1]) << 16);
-            const float wl0 = static_cast<float>(kIQ4NLValues[q & 15u]);
-            const float wh0 = static_cast<float>(kIQ4NLValues[(q >> 4) & 15u]);
-            const float wl1 = static_cast<float>(kIQ4NLValues[(q >> 8) & 15u]);
-            const float wh1 = static_cast<float>(kIQ4NLValues[(q >> 12) & 15u]);
-            const float wl2 = static_cast<float>(kIQ4NLValues[(q >> 16) & 15u]);
-            const float wh2 = static_cast<float>(kIQ4NLValues[(q >> 20) & 15u]);
-            const float wl3 = static_cast<float>(kIQ4NLValues[(q >> 24) & 15u]);
-            const float wh3 = static_cast<float>(kIQ4NLValues[(q >> 28) & 15u]);
+            const uint32_t low = iq_lowbit::pack_iq4nl_4(q);
+            const uint32_t high = iq_lowbit::pack_iq4nl_4(q >> 4);
             const int lo = (b << 8) + (ib << 5) + at;
             const int hi = lo + 16;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 const float4 xl = *reinterpret_cast<const float4*>(xs[t] + lo);
                 const float4 xh = *reinterpret_cast<const float4*>(xs[t] + hi);
-                const float d0 = fmaf(wl3, xl.w, fmaf(wl2, xl.z, fmaf(wl1, xl.y, wl0 * xl.x)));
-                const float d1 = fmaf(wh3, xh.w, fmaf(wh2, xh.z, fmaf(wh1, xh.y, fmaf(wh0, xh.x, d0))));
+                const float d0 = packed_dot4(low, xl, 0.0f);
+                const float d1 = packed_dot4(high, xh, d0);
                 sum[t] = fmaf(dl, d1, sum[t]);
             }
         }
@@ -1935,24 +1941,21 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
 
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = row + size_t(b) * 176;
-        const uint8_t* sc = blk + 4;
         const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk + 16 + at);
         const uint32_t q = *reinterpret_cast<const uint32_t*>(blk + 48 + 4 * lane);
         const int ql = static_cast<int>((q & 0x0F0F0F0Fu) | (((qh >> bit_lo) & 0x01010101u) << 4));
         const int qhi = static_cast<int>(((q >> 4) & 0x0F0F0F0Fu) | (((qh >> bit_hi) & 0x01010101u) << 4));
-        int s_lo, m_lo, s_hi, m_hi;
-        if (pair < 2) {
-            s_lo = sc[2 * pair] & 63;
-            m_lo = sc[2 * pair + 4] & 63;
-            s_hi = sc[2 * pair + 1] & 63;
-            m_hi = sc[2 * pair + 5] & 63;
-        } else {
-            s_lo = (sc[2 * pair + 4] & 15) | ((sc[2 * pair - 4] >> 6) << 4);
-            m_lo = (sc[2 * pair + 4] >> 4) | ((sc[2 * pair] >> 6) << 4);
-            s_hi = (sc[2 * pair + 5] & 15) | ((sc[2 * pair - 3] >> 6) << 4);
-            m_hi = (sc[2 * pair + 5] >> 4) | ((sc[2 * pair + 1] >> 6) << 4);
-        }
-        const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+        // Decode two scales and minima together. The last two pairs take
+        // their high bits from the first two pairs.
+        const auto* words = reinterpret_cast<const uint32_t*>(blk);
+        const uint4 header = make_uint4(words[0], words[1], words[2], words[3]);
+        const uint32_t shift = (pair & 1) * 16;
+        const unsigned a = header.y >> shift, c = header.z >> shift, e = header.w >> shift;
+        const unsigned ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
+        const unsigned mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        const int s_lo = ss & 63, s_hi = ss >> 8, m_lo = mm & 63, m_hi = mm >> 8;
+        const float d = __half2float(__ushort_as_half(header.x));
+        const float dmin = __half2float(__ushort_as_half(header.x >> 16));
         const float ds_lo = d * float(s_lo), ds_hi = d * float(s_hi);
         const float dm_lo = -dmin * float(m_lo), dm_hi = -dmin * float(m_hi);
 
@@ -2009,11 +2012,12 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
         const uint32_t tops = uint32_t(hi16[0]) | (uint32_t(hi16[1]) << 16);
         const uint32_t u1 = (nibbles & 0x0F0F0F0Fu) | (((tops >> (2 * sub)) & 0x03030303u) << 4);
         const uint32_t u2 = ((nibbles >> 4) & 0x0F0F0F0Fu) | (((tops >> (2 * sub + 4)) & 0x03030303u) << 4);
-        const int32_t q1 = static_cast<int32_t>((u1 & 0x1F1F1F1Fu) | ((~u1 & 0x20202020u) * 7u));
-        const int32_t q2 = static_cast<int32_t>((u2 & 0x1F1F1F1Fu) | ((~u2 & 0x20202020u) * 7u));
+        // Set bit 7 before subtracting 32 to prevent borrowing across bytes.
+        const int32_t q1 = static_cast<int32_t>(((u1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int32_t q2 = static_cast<int32_t>(((u2 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
 
         const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
-        const float d = load_half_u8(blk + 208);
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk + 208));
         const float ds1 = d * static_cast<float>(sc[2 * first + (at >> 4)]);
         const float ds2 = d * static_cast<float>(sc[2 * second + (at >> 4)]);
 
@@ -4151,8 +4155,8 @@ __global__ void recurrent_deltanet_decode_kernel(const float* __restrict__ qkv,
     const float* v_g = qkv + 2 * key_width + head * dim;
     const float* z_g = z + head * dim;
 
-    __shared__ float sq[256];
-    __shared__ float sk[256];
+    __shared__ __align__(16) float sq[256];
+    __shared__ __align__(16) float sk[256];
     __shared__ float sout[256];
 
     for (int i = tid; i < dim; i += blockDim.x) {
@@ -5102,6 +5106,39 @@ __global__ void qsa_q_norm_rope_kernel(float* __restrict__ iq, const float* __re
     if (h >= index_heads) return;
     apply_norm_rope_warp(iq + (size_t(blockIdx.y) * index_heads + h) * dim, idx_q_norm, rope_freq, dim, pairs, pos, positions,
                          eps, threadIdx.x);
+}
+
+// A complete pool resets the running sum. Give each completed pool one warp.
+// Only the first warp touches the carry, including any tail for the next chunk.
+__global__ void qsa_pool_prefill_kernel(const float* __restrict__ raw_k, float* __restrict__ pool_sum,
+                                        const float* __restrict__ idx_k_norm, const float* __restrict__ rope_freq,
+                                        __half* __restrict__ pooled_keys, int pairs, int pool_size,
+                                        const int* positions, int pos, int M, float eps) {
+    constexpr int dim = 128;
+    const int lane = threadIdx.x;
+    const int pool = pos / pool_size + blockIdx.x;
+    const int begin = pool * pool_size;
+    const int first = max(0, begin - pos);
+    const int end = begin + pool_size - pos;
+    const float inv = 1.0f / float(pool_size);
+    __shared__ float mean[dim];
+    for (int i = lane; i < dim; i += 32) {
+        float sum = blockIdx.x == 0 ? pool_sum[i] : 0.0f;
+        for (int m = first; m < end; ++m)
+            sum += __half2float(__float2half_rn(raw_k[size_t(m) * dim + i]));
+        mean[i] = sum * inv;
+        if (blockIdx.x == 0) {
+            float tail = 0.0f;
+            for (int m = M - (pos + M) % pool_size; m < M; ++m)
+                tail += __half2float(__float2half_rn(raw_k[size_t(m) * dim + i]));
+            pool_sum[i] = tail;
+        }
+    }
+    __syncwarp();
+    apply_norm_rope_warp(mean, idx_k_norm, rope_freq, dim, pairs, begin, positions, eps, lane);
+    __syncwarp();
+    for (int i = lane; i < dim; i += 32)
+        pooled_keys[size_t(pool) * dim + i] = __float2half_rn(mean[i]);
 }
 
 // The pooled index keys of a prefill chunk. Sums carry across tokens, so one warp walks the chunk.
@@ -6294,28 +6331,6 @@ __device__ __forceinline__ void dot_gate_up_multi(const uint8_t* gate, const uin
     dot_quant_rows<Q, NT>(up, xs, K, lane, 0, 1, up_out);
 }
 
-constexpr int kMaxMoePlanSlots = kMaxVerifyTokens * kMaxTopExperts;
-constexpr int kMaxDoorbellLayers = 64;
-constexpr uint32_t kDoorbellError = 0xFFFFFFFFu;
-constexpr int kMissGridBlocks = 116;
-
-struct MoeLayerPlan {
-    int n_unique_hits;
-    int n_misses;
-    int n_unique_misses;
-    int n_unique_all;
-    int u_hit_row[kMaxMoePlanSlots];
-    int u_hit_count[kMaxMoePlanSlots];
-    int u_hit_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
-    int u_miss_row[kMaxMoePlanSlots];
-    int u_miss_count[kMaxMoePlanSlots];
-    int u_miss_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
-    const uint8_t* u_slab[kMaxMoePlanSlots];
-    uint8_t u_is_host[kMaxMoePlanSlots];
-    int u_all_count[kMaxMoePlanSlots];
-    int u_all_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
-};
-
 struct SlabUpdate {
     int key;
     int row;
@@ -6383,166 +6398,6 @@ __global__ void moe_plan_slab_kernel(const int* __restrict__ exp_ids,
         }
     }
     plan->n_unique_all = nu;
-}
-
-struct alignas(64) DoorbellLayerSlot {
-    uint32_t gpu_seq;
-    uint32_t host_done;
-    int n_misses;
-    int all_count;
-    int n_updates;
-    int miss_experts[kMaxMoePlanSlots];
-    int miss_rows[kMaxMoePlanSlots];
-    int all_experts[kMaxMoePlanSlots];
-    int2 updates[kMaxMoePlanSlots * 2];
-};
-
-struct alignas(64) HostDoorbell {
-    uint32_t finish_seq;
-    int pad[15];
-    DoorbellLayerSlot layers[kMaxDoorbellLayers];
-};
-
-// Snapshot VRAM hit rows in parallel, deduplicate resident experts across M tokens, log routed IDs
-// to VRAM (zero PCIe writes on zero-miss layers), and ring the host doorbell ONLY on misses.
-__global__ void moe_plan_hits_doorbell_kernel(const int* __restrict__ exp_ids,
-                                              const int* __restrict__ layer_row_of,
-                                              int* __restrict__ hit_rows,
-                                              int* __restrict__ d_layer_all_experts,
-                                              MoeLayerPlan* __restrict__ plan,
-                                              DoorbellLayerSlot* __restrict__ db_layer,
-                                              const uint32_t* __restrict__ d_round_seq,
-                                              int count) {
-    __shared__ int s_exp[kMaxMoePlanSlots];
-    __shared__ int s_row[kMaxMoePlanSlots];
-    for (int i = threadIdx.x; i < count; i += blockDim.x) {
-        const int exp = exp_ids[i];
-        const int row = layer_row_of[exp];
-        s_exp[i] = exp;
-        s_row[i] = row;
-        hit_rows[i] = row;
-        if (d_layer_all_experts) d_layer_all_experts[i] = exp;
-    }
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-    int nh = 0;
-    int nm = 0;
-    int miss_exps[kMaxMoePlanSlots];
-    for (int slot = 0; slot < count; ++slot) {
-        const int exp = s_exp[slot];
-        const int row = s_row[slot];
-        if (row >= 0) {
-            int found = -1;
-            for (int u = 0; u < nh; ++u) {
-                if (plan->u_hit_row[u] == row) {
-                    found = u;
-                    break;
-                }
-            }
-            if (found >= 0) {
-                const int c = plan->u_hit_count[found];
-                if (c < kMaxVerifyTokens) {
-                    plan->u_hit_slots[found * kMaxVerifyTokens + c] = slot;
-                    plan->u_hit_count[found] = c + 1;
-                }
-            } else {
-                plan->u_hit_row[nh] = row;
-                plan->u_hit_count[nh] = 1;
-                plan->u_hit_slots[nh * kMaxVerifyTokens] = slot;
-                ++nh;
-            }
-        } else {
-            bool dup = false;
-            for (int j = 0; j < nm; ++j) {
-                if (miss_exps[j] == exp) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) miss_exps[nm++] = exp;
-        }
-    }
-    plan->n_unique_hits = nh;
-    plan->n_misses = nm;
-    plan->n_unique_misses = 0;
-    if (db_layer && nm > 0) {
-        db_layer->all_count = count;
-        for (int slot = 0; slot < count; ++slot) db_layer->all_experts[slot] = s_exp[slot];
-        db_layer->n_misses = nm;
-        for (int j = 0; j < nm; ++j) db_layer->miss_experts[j] = miss_exps[j];
-        __threadfence_system();
-        *reinterpret_cast<volatile uint32_t*>(&db_layer->gpu_seq) = *d_round_seq;
-    }
-}
-
-// Fast-path zero-miss exit; when misses exist, wait for host DMA completion, update d_row_of,
-// and group missed slots by unique uploaded VRAM row.
-__global__ void moe_wait_miss_doorbell_kernel(const int* __restrict__ exp_ids,
-                                              const int* __restrict__ hit_rows,
-                                              int* __restrict__ d_row_of,
-                                              const int* __restrict__ layer_row_of,
-                                              MoeLayerPlan* __restrict__ plan,
-                                              const DoorbellLayerSlot* __restrict__ db_layer,
-                                              const uint32_t* __restrict__ d_round_seq,
-                                              int count) {
-    if (threadIdx.x != 0) return;
-    if (plan->n_misses == 0) {
-        plan->n_unique_misses = 0;
-        return;
-    }
-    const uint32_t target = *d_round_seq;
-    uint32_t seen = 0;
-    do {
-        seen = *reinterpret_cast<const volatile uint32_t*>(&db_layer->host_done);
-    } while (seen != target && seen != kDoorbellError);
-    if (seen == kDoorbellError) {
-        plan->n_unique_misses = 0;
-        return;
-    }
-    __threadfence_system();
-    const int nu = *reinterpret_cast<const volatile int*>(&db_layer->n_updates);
-    for (int i = 0; i < nu; ++i) {
-        const int x = *reinterpret_cast<const volatile int*>(&db_layer->updates[i].x);
-        const int y = *reinterpret_cast<const volatile int*>(&db_layer->updates[i].y);
-        d_row_of[x] = y;
-    }
-    __threadfence();
-    const int nm_db = *reinterpret_cast<const volatile int*>(&db_layer->n_misses);
-    int nm_u = 0;
-    for (int slot = 0; slot < count; ++slot) {
-        if (hit_rows[slot] >= 0) continue;
-        const int exp = exp_ids[slot];
-        int row = layer_row_of[exp];
-        if (row < 0) {
-            for (int j = 0; j < nm_db; ++j) {
-                if (*reinterpret_cast<const volatile int*>(&db_layer->miss_experts[j]) == exp) {
-                    row = *reinterpret_cast<const volatile int*>(&db_layer->miss_rows[j]);
-                    break;
-                }
-            }
-        }
-        if (row < 0) continue;
-        int found = -1;
-        for (int u = 0; u < nm_u; ++u) {
-            if (plan->u_miss_row[u] == row) {
-                found = u;
-                break;
-            }
-        }
-        if (found >= 0) {
-            const int c = plan->u_miss_count[found];
-            if (c < kMaxVerifyTokens) {
-                plan->u_miss_slots[found * kMaxVerifyTokens + c] = slot;
-                plan->u_miss_count[found] = c + 1;
-            }
-        } else {
-            plan->u_miss_row[nm_u] = row;
-            plan->u_miss_count[nm_u] = 1;
-            plan->u_miss_slots[nm_u * kMaxVerifyTokens] = slot;
-            ++nm_u;
-        }
-    }
-    plan->n_unique_misses = nm_u;
 }
 
 __global__ void doorbell_finish_kernel(HostDoorbell* __restrict__ db, const uint32_t* __restrict__ d_round_seq) {
@@ -6815,13 +6670,7 @@ __host__ __device__ constexpr int iq_dp4a_block_bytes(uint32_t q) {
     return q == QUANT_IQ3_XXS ? 98 : q == QUANT_IQ4_XS ? 136 : iq_lowbit::block_bytes(q);
 }
 
-__device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t q) {
-    uint32_t r = static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[q & 15u]));
-    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 8) & 15u])) << 8;
-    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 16) & 15u])) << 16;
-    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 24) & 15u])) << 24;
-    return static_cast<int32_t>(r);
-}
+using iq_lowbit::pack_iq4nl_4;
 
 template <Quant Q>
 __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, int g8,
@@ -8798,6 +8647,141 @@ __device__ __forceinline__ void stage_iq_qs64_i8(const uint8_t* __restrict__ blk
     dst_d[2 * half_id + 1] = db1;
 }
 
+constexpr int kRegisterRows = 128, kRegisterTokens = 64;
+
+// Stage one 256-column activation tile per block. Each warp decodes 16 output
+// rows straight into the MMA registers, reusing them across 64 routed tokens.
+template <Quant Q, bool GateUp>
+__global__ void moe_tile_register_kernel(const uint8_t* __restrict__ weights, const uint8_t* __restrict__ up_exps,
+                                         size_t row_bytes, size_t expert_bytes, const int8_t* __restrict__ xq,
+                                         const __half2* __restrict__ xds, const int* __restrict__ exp_offsets,
+                                         const int* __restrict__ bucket_tok,
+                                         std::conditional_t<GateUp, __half, float>* __restrict__ out, int K, int N,
+                                         const int* __restrict__ slot_of, int exp_begin, int slot_base) {
+#if QWEN4_DEVICE_SM80
+    static_assert(is_iq_mma_i8_type(Q));
+    constexpr int projections = GateUp ? 2 : 1;
+    constexpr bool split = is_iq_mma_two_half_scales(Q);
+    const int expert = exp_begin + blockIdx.z;
+    const int start = exp_offsets[expert];
+    const int out_start = start - slot_base;
+    const int count = exp_offsets[expert + 1] - start;
+    if (int(blockIdx.y) * kRegisterTokens >= count) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, tig = lane & 3;
+    const int row = blockIdx.x * kRegisterRows + warp * 16 + group;
+    const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
+    // Eight warps stage 16 rows per iteration. Pad the shared strides
+    // to spread the activation vectors and scales across banks.
+    const int slot = tid >> 4;
+    const int segment = tid & 15;
+    __shared__ __align__(16) int8_t sx[kRegisterTokens][256 + 16];
+    __shared__ float ds[8][kRegisterTokens + 4];
+    for (int t0 = blockIdx.y * kRegisterTokens; t0 < count; t0 += gridDim.y * kRegisterTokens) {
+        const int tokens = min(kRegisterTokens, count - t0);
+        float acc[projections][8][4] = {};
+        for (int k = 0; k < K; k += 256) {
+            #pragma unroll
+            for (int r = slot; r < kRegisterTokens; r += 16) {
+                int tok = 0;
+                if (r < tokens) tok = GateUp ? bucket_tok[start + t0 + r] : out_start + t0 + r;
+                const size_t off = size_t(tok) * K + k;
+                *reinterpret_cast<uint4*>(&sx[r][segment * 16]) =
+                    *reinterpret_cast<const uint4*>(xq + off + segment * 16);
+                if (segment < 8) ds[segment][r] = __low2float(xds[(off >> 5) + segment]);
+            }
+            __syncthreads();
+            #pragma unroll 2
+            for (int sub = 0; sub < 8; ++sub) {
+                uint32_t a[projections][4];
+                float d[projections][2], hi[projections][2];
+                #pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    // Windowed INT8 projections have K and N divisible by 256.
+                    const size_t offset =
+                        base + size_t(row + 8 * z) * row_bytes + size_t(k >> 8) * iq_dp4a_block_bytes(Q);
+                    #pragma unroll
+                    for (int u = 0; u < projections; ++u) {
+                        const uint8_t* b = (u ? up_exps : weights) + offset;
+                        float scale, delta;
+                        int32_t w0, w1;
+                        decode8_iq_i8<Q>(b, 4 * sub + tig, scale, w0, w1, delta);
+                        if constexpr (split) {
+                            // Each lane decoded eight adjacent weights. Swap one
+                            // word between lanes 0/2 and 1/3 so each MMA gets
+                            // four words with the same 16-weight scale.
+                            const int other = __shfl_xor_sync(0xffffffffu, tig < 2 ? w1 : w0, 2);
+                            const float other_d = __shfl_xor_sync(0xffffffffu, scale, 2);
+                            hi[u][z] = tig < 2 ? other_d : scale;
+                            if (tig < 2)
+                                w1 = other;
+                            else {
+                                w0 = other;
+                                scale = other_d;
+                            }
+                        }
+                        d[u][z] = scale;
+                        a[u][z] = w0;
+                        a[u][z + 2] = w1;
+                    }
+                }
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    if (g * 8 >= tokens) break;
+                    // Match the word order of the weight fragment. A single
+                    // scale permits both words of each lane to stay adjacent.
+                    const int col = split ? 8 * (tig & 1) + 4 * (tig >> 1) : 8 * tig;
+                    uint32_t b0, b1;
+                    if constexpr (split) {
+                        b0 = shared_u32_i8(&sx[g * 8 + group][32 * sub + col]);
+                        b1 = shared_u32_i8(&sx[g * 8 + group][32 * sub + col + 16]);
+                    } else {
+                        const uint2 bx = *reinterpret_cast<const uint2*>(&sx[g * 8 + group][32 * sub + col]);
+                        b0 = bx.x;
+                        b1 = bx.y;
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < projections; ++u) {
+                        int32_t lo[4] = {}, upper[4] = {};
+                        if constexpr (split) {
+                            ik2::k::mma16816_s8(lo, a[u][0], a[u][1], b0);
+                            ik2::k::mma16816_s8(upper, a[u][2], a[u][3], b1);
+                        } else
+                            ik2::k::mma16832_s8(lo, a[u], b0, b1);
+                        #pragma unroll
+                        for (int i = 0; i < 4; i++) {
+                            const float dx = ds[sub][g * 8 + 2 * tig + (i & 1)];
+                            float& value = acc[u][g][i];
+                            if constexpr (split)
+                                value =
+                                    fmaf(dx, fmaf(d[u][i >> 1], float(lo[i]), hi[u][i >> 1] * float(upper[i])), value);
+                            else
+                                value = fmaf(d[u][i >> 1] * dx, float(lo[i]), value);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = t0 + 8 * g + 2 * tig + (i & 1);
+                const int rr = row + 8 * (i >> 1);
+                if (idx >= count) continue;
+                const float v = acc[0][g][i];
+                const size_t dst = size_t(out_start + idx) * N + rr;
+                if constexpr (GateUp)
+                    out[dst] = __float2half_rn(v * d_sigmoid(v) * acc[1][g][i]);
+                else
+                    out[dst] = v;
+            }
+        }
+    }
+#endif
+}
+
 template <Quant Q>
 __global__ void moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                               size_t row_bytes, size_t expert_bytes,
@@ -8808,10 +8792,10 @@ __global__ void moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_e
                                               const int* __restrict__ active_experts = nullptr,
                                               const int* __restrict__ n_active = nullptr) {
 #if QWEN4_DEVICE_SM80
-    int expert = exp_begin + blockIdx.y;
+    int expert = exp_begin + blockIdx.z;
     if (active_experts) {
-        if (blockIdx.y >= *n_active) return;
-        expert = active_experts[blockIdx.y];
+        if (blockIdx.z >= *n_active) return;
+        expert = active_experts[blockIdx.z];
     }
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -8841,7 +8825,7 @@ __global__ void moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_e
     int8_t* dst_w_row = is_up ? s_wu[stage_row] : s_wg[stage_row];
     float* dst_d_row = is_up ? s_du[stage_row] : s_dg[stage_row];
 
-    for (int t0 = 0; t0 < count; t0 += kQ8TileTokens) {
+    for (int t0 = blockIdx.y * kQ8TileTokens; t0 < count; t0 += gridDim.y * kQ8TileTokens) {
         const int tokens = min(kQ8TileTokens, count - t0);
         const int tok_base = warp_n * 32;
         const int warp_tokens = max(0, min(32, tokens - tok_base));
@@ -8981,10 +8965,10 @@ __global__ void moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps
                                            const int* __restrict__ active_experts = nullptr,
                                            const int* __restrict__ n_active = nullptr) {
 #if QWEN4_DEVICE_SM80
-    int expert = exp_begin + blockIdx.y;
+    int expert = exp_begin + blockIdx.z;
     if (active_experts) {
-        if (blockIdx.y >= *n_active) return;
-        expert = active_experts[blockIdx.y];
+        if (blockIdx.z >= *n_active) return;
+        expert = active_experts[blockIdx.z];
     }
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -9009,7 +8993,7 @@ __global__ void moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps
     const bool live_row = row0 + stage_row < width;
     const uint8_t* down_row = down_exps + base + size_t(row0 + stage_row) * row_bytes;
 
-    for (int t0 = 0; t0 < count; t0 += kQ8DownTokens) {
+    for (int t0 = blockIdx.y * kQ8DownTokens; t0 < count; t0 += gridDim.y * kQ8DownTokens) {
         const int tokens = min(kQ8DownTokens, count - t0);
         const int tok_base = warp_n * 32;
         const int warp_tokens = max(0, min(32, tokens - tok_base));
@@ -9970,16 +9954,54 @@ __global__ void attn_splitkv_reduce_kernel(const float* __restrict__ part_m,
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// In [1024, 2048) adjacent halves are one unit apart. Insert the biased
+// bytes into 0x6400 (1024) and subtract 1152 to recover two signed integers.
+// Their products with a half scale fit exactly in FP32 before half rounding.
+template <unsigned Selector>
+__device__ __forceinline__ uint32_t scale_q8_pair(uint32_t biased, __half2 scale) {
+    const uint32_t bits = __byte_perm(biased, 0x64646464u, Selector);
+    __half2 pair;
+    memcpy(&pair, &bits, sizeof(pair));
+    const __half2 q = __hsub2_rn(pair, __float2half2_rn(1152.0f));
+    const __half2 result = __hmul2_rn(q, scale);
+    uint32_t packed;
+    memcpy(&packed, &result, sizeof(packed));
+    return packed;
+}
+
+__device__ __forceinline__ void stage_q8_tile(__half* dst, const void* cache, const void* scales,
+                                              const int* sel, int j, int count, int kv_heads, int v) {
+    const bool valid = j < count;
+    const size_t row = size_t(valid ? (sel ? sel[j] : j) : 0) * kv_heads;
+    const auto* bytes = static_cast<const int8_t*>(cache) + row * 256 + v * 8;
+    const uint2 raw = *reinterpret_cast<const uint2*>(bytes);
+    const __half scale = static_cast<const __half*>(scales)[row * 8 + (v >> 2)];
+    const __half2 d = __half2half2(valid ? scale : __float2half_rn(0.0f));
+    const uint32_t x = raw.x ^ 0x80808080u, y = raw.y ^ 0x80808080u;
+    *reinterpret_cast<uint4*>(dst) = make_uint4(
+        scale_q8_pair<0x4140>(x, d), scale_q8_pair<0x4342>(x, d),
+        scale_q8_pair<0x4140>(y, d), scale_q8_pair<0x4342>(y, d));
+}
+#endif
+
 // Fused online-softmax Flash-QSA Tensor-Core attention for prefill chunks (head_dim <= 256, per_kv <= 8).
-// Uses BK=32 keys/step (23 KB smem -> 4 blocks/SM high occupancy to hide L2 latency), caches s_pos[32] once
-// per tile, coalesces K/V loads with uint4, and orders grid as (M, kv_heads) for L2 residency.
-template <KvMode KV>
+// Each step covers 32 keys. For Q8 on SM89 each warp owns its K and V tiles,
+// so only scores and softmax results need block-wide synchronization.
+template <KvMode KV, bool WarpTiles = false>
 __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                       const void* __restrict__ k_cache_v, const void* __restrict__ v_cache_v,
                                       const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
                                       const int* __restrict__ selected, const int* __restrict__ visible,
                                       const int* __restrict__ use_selected, float* __restrict__ out,
-                                      int heads, int kv_heads, int head_dim, int selected_stride) {
+                                      int heads, int kv_heads, int dim, int selected_stride) {
+    static_assert(!WarpTiles || KV == KvMode::Q8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool local = WarpTiles;
+#else
+    constexpr bool local = false;
+#endif
+    const int head_dim = local ? 256 : dim;
     const int m = blockIdx.x;
     const int kv_head = blockIdx.y;
     const int count = visible[m];
@@ -9993,25 +10015,30 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
 
-    __shared__ __half s_q[8][264];
-    __shared__ __half s_kv[32][264];
-    __shared__ float s_scores[8][32];
-    __shared__ float s_partial[8][32];
+    __shared__ __half s_q[local ? 1 : 8][local ? 1 : 264];
+    constexpr int pitch = local ? 40 : 32;
+    __shared__ __align__(16) __half storage[local ? 4 * 16 * 72 : 32 * 264];
+    auto s_kv = reinterpret_cast<__half (*)[264]>(storage);
+    __half* tile = storage + (local ? warp * 16 * 72 : 0);
+    __shared__ float s_scores[8][pitch];
+    __shared__ float s_partial[8][pitch];
     __shared__ __half s_probs[8][40];
     __shared__ int s_pos[32];
     __shared__ float s_m[8], s_l[8], s_alpha[8];
 
     const int vecs = head_dim >> 3;
-    for (int idx = tid; idx < 8 * vecs; idx += 128) {
-        const int h = idx / vecs;
-        const int v = idx - h * vecs;
-        if (h < per_kv) {
-            const __half* qp = qg_half + (size_t(m) * heads + kv_head * per_kv + h) * 2 * head_dim + v * 8;
-            uint4 qv;
-            memcpy(&qv, qp, sizeof(qv));
-            *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = qv;
-        } else {
-            *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = make_uint4(0, 0, 0, 0);
+    if constexpr (!local) {
+        for (int idx = tid; idx < 8 * vecs; idx += 128) {
+            const int h = idx / vecs;
+            const int v = idx - h * vecs;
+            if (h < per_kv) {
+                const __half* qp = qg_half + (size_t(m) * heads + kv_head * per_kv + h) * 2 * head_dim + v * 8;
+                uint4 qv;
+                memcpy(&qv, qp, sizeof(qv));
+                *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = qv;
+            } else {
+                *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = make_uint4(0, 0, 0, 0);
+            }
         }
     }
     if (tid < 8) {
@@ -10019,7 +10046,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         s_l[tid] = 0.0f;
         s_alpha[tid] = 1.0f;
     }
-    if (tid < 32) {
+    if (!local && tid < 32) {
         s_pos[tid] = (tid < count) ? (sel ? sel[tid] : tid) : -1;
     }
     __syncthreads();
@@ -10031,6 +10058,16 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     const int half_d = (head_dim / 32) * 16;
     const int d_begin = d_half ? half_d : 0;
     const int d_end = d_half ? head_dim : half_d;
+
+    // Each SM89 lane uses the same query fragment for every group of 32 keys.
+    uint32_t query[16] = {};
+    if constexpr (local) {
+        if (group < per_kv) {
+            const __half* qp = qg_half + (size_t(m) * heads + kv_head * per_kv + group) * 2 * head_dim + d_begin + 2 * tig;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) query[i] = shared_pair(qp + 8 * i);
+        }
+    }
 
     const void* k_base = (KV == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const int8_t*>(k_cache_v) + size_t(kv_head) * head_dim)
@@ -10054,34 +10091,62 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
             : nullptr;
 
     for (int j0 = 0; j0 < count; j0 += 32) {
-        // 1. Stage 32 keys into s_kv with coalesced loads using cached s_pos.
-        for (int idx = tid; idx < 32 * vecs; idx += 128) {
-            const int r = idx / vecs;
-            const int v = idx - r * vecs;
-            const int pos_j = s_pos[r];
-            if (pos_j >= 0) {
-                stage_kv_vec8<KV>(&s_kv[r][v * 8], k_base, ks_base, size_t(pos_j), kv_stride, sc_stride, v);
-            } else {
-                *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
+        float sc[4] = {};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (local) {
+            // Keep just 16 x 64 halves per warp, with eight halves of padding per row.
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r = 4 * i + (lane >> 3), v = lane & 7;
+                    stage_q8_tile(tile + r * 72 + 8 * v, k_base, ks_base, sel,
+                                  j0 + 16 * key_half + r, count, kv_heads, 16 * d_half + part * 8 + v);
+                }
+                __syncwarp();
+                #pragma unroll
+                for (int k = 0; k < 64; k += 16) {
+                    uint32_t a[4];
+                    const int offset = (lane & 15) * 72 + k + 8 * (lane >> 4);
+                    const unsigned addr = __cvta_generic_to_shared(tile + offset);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr) : "memory");
+                    const int q = part * 8 + k / 8;
+                    ik2::k::mma16816(sc, a, query[q], query[q + 1]);
+                }
+                __syncwarp();
+            }
+        } else
+#endif
+        {
+            // 1. Stage 32 keys into s_kv with coalesced loads using cached s_pos.
+            for (int idx = tid; idx < 32 * vecs; idx += 128) {
+                const int r = idx / vecs;
+                const int v = idx - r * vecs;
+                const int pos_j = s_pos[r];
+                if (pos_j >= 0) {
+                    stage_kv_vec8<KV>(&s_kv[r][v * 8], k_base, ks_base, size_t(pos_j), kv_stride, sc_stride, v);
+                } else {
+                    *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
+
+            // 2. Compute S = K @ Q^T via mma16816 (warps split keys 0..15/16..31 and head_dim halves).
+            const int r0 = key_half * 16 + group;
+            for (int k = d_begin; k < d_end; k += 16) {
+                const uint32_t a[4] = {
+                    shared_pair(&s_kv[r0][k + 2 * tig]),
+                    shared_pair(&s_kv[r0 + 8][k + 2 * tig]),
+                    shared_pair(&s_kv[r0][k + 2 * tig + 8]),
+                    shared_pair(&s_kv[r0 + 8][k + 2 * tig + 8]),
+                };
+                const uint32_t b0 = shared_pair(&s_q[group][k + 2 * tig]);
+                const uint32_t b1 = shared_pair(&s_q[group][k + 2 * tig + 8]);
+                ik2::k::mma16816(sc, a, b0, b1);
             }
         }
-        __syncthreads();
-
-        // 2. Compute S = K @ Q^T via mma16816 (warps split keys 0..15/16..31 and head_dim halves).
-        float sc[4] = {};
-        const int r0 = key_half * 16 + group;
-        for (int k = d_begin; k < d_end; k += 16) {
-            const uint32_t a[4] = {
-                shared_pair(&s_kv[r0][k + 2 * tig]),
-                shared_pair(&s_kv[r0 + 8][k + 2 * tig]),
-                shared_pair(&s_kv[r0][k + 2 * tig + 8]),
-                shared_pair(&s_kv[r0 + 8][k + 2 * tig + 8]),
-            };
-            const uint32_t b0 = shared_pair(&s_q[group][k + 2 * tig]);
-            const uint32_t b1 = shared_pair(&s_q[group][k + 2 * tig + 8]);
-            ik2::k::mma16816(sc, a, b0, b1);
-        }
-        float (*dst_s)[32] = d_half ? s_partial : s_scores;
+        float (*dst_s)[pitch] = d_half ? s_partial : s_scores;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int key_loc = key_half * 16 + group + (i >> 1) * 8;
@@ -10090,6 +10155,17 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         }
         __syncthreads();
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (local) {
+            // Stage the first 16 values before softmax.
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = 4 * i + (lane >> 3), v = lane & 7;
+                stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
+                              j0 + r, count, kv_heads, warp * 8 + v);
+            }
+        }
+#endif
         // 3. Online softmax: each warp handles 2 query heads, 32 lanes = 32 keys.
         const bool valid_key = (j0 + lane < count);
         #pragma unroll
@@ -10121,56 +10197,90 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         // 4. Rescale running O accumulators + stage 32 values into s_kv using cached s_pos.
         const float a0 = s_alpha[2 * tig];
         const float a1 = s_alpha[2 * tig + 1];
-        for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
+        for (int t = 0, dt = warp; local ? t < 4 : dt < n_dtiles; ++t, dt += 4) {
             o_acc[t][0] *= a0; o_acc[t][1] *= a1;
             o_acc[t][2] *= a0; o_acc[t][3] *= a1;
         }
-        for (int idx = tid; idx < 32 * vecs; idx += 128) {
-            const int r = idx / vecs;
-            const int v = idx - r * vecs;
-            const int pos_j = s_pos[r];
-            if (pos_j >= 0) {
-                stage_kv_vec8<KV>(&s_kv[r][v * 8], v_base, vs_base, size_t(pos_j), kv_stride, sc_stride, v);
-            } else {
-                *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
+        if constexpr (!local) {
+            for (int idx = tid; idx < 32 * vecs; idx += 128) {
+                const int r = idx / vecs;
+                const int v = idx - r * vecs;
+                const int pos_j = s_pos[r];
+                if (pos_j >= 0) {
+                    stage_kv_vec8<KV>(&s_kv[r][v * 8], v_base, vs_base, size_t(pos_j), kv_stride, sc_stride, v);
+                } else {
+                    *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
 
         // 5. Accumulate O += V^T @ P^T via mma16816 over 32 keys, and prefetch next tile's s_pos.
-        for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
-            const int d0 = dt * 16 + group;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (local) {
             #pragma unroll
-            for (int k_sub = 0; k_sub < 32; k_sub += 16) {
-                const int k0 = k_sub + 2 * tig;
-                const int k1 = k0 + 8;
-                const uint32_t a[4] = {
-                    wy_pack_h2(s_kv[k0][d0], s_kv[k0 + 1][d0]),
-                    wy_pack_h2(s_kv[k0][d0 + 8], s_kv[k0 + 1][d0 + 8]),
-                    wy_pack_h2(s_kv[k1][d0], s_kv[k1 + 1][d0]),
-                    wy_pack_h2(s_kv[k1][d0 + 8], s_kv[k1 + 1][d0 + 8]),
-                };
+            for (int part = 0; part < 2; ++part) {
+                if (part) {
+                    __syncwarp();
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int r = 4 * i + (lane >> 3), v = lane & 7;
+                        stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
+                                      j0 + 16 + r, count, kv_heads, warp * 8 + v);
+                    }
+                    __syncwarp();
+                }
+                const int k0 = part * 16 + 2 * tig;
                 const uint32_t b0 = shared_pair(&s_probs[group][k0]);
-                const uint32_t b1 = shared_pair(&s_probs[group][k1]);
-                ik2::k::mma16816(o_acc[t], a, b0, b1);
+                const uint32_t b1 = shared_pair(&s_probs[group][k0 + 8]);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    uint32_t a[4];
+                    const int row = (lane & 7) + 8 * (lane >> 4);
+                    const int col = t * 16 + 8 * ((lane >> 3) & 1);
+                    const unsigned addr = __cvta_generic_to_shared(tile + row * 72 + col);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr) : "memory");
+                    ik2::k::mma16816(o_acc[t], a, b0, b1);
+                }
             }
+            __syncwarp();
+        } else
+#endif
+        {
+            for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
+                const int d0 = dt * 16 + group;
+                #pragma unroll
+                for (int k_sub = 0; k_sub < 32; k_sub += 16) {
+                    const int k0 = k_sub + 2 * tig;
+                    const int k1 = k0 + 8;
+                    uint32_t a[4];
+                    a[0] = wy_pack_h2(s_kv[k0][d0], s_kv[k0 + 1][d0]);
+                    a[1] = wy_pack_h2(s_kv[k0][d0 + 8], s_kv[k0 + 1][d0 + 8]);
+                    a[2] = wy_pack_h2(s_kv[k1][d0], s_kv[k1 + 1][d0]);
+                    a[3] = wy_pack_h2(s_kv[k1][d0 + 8], s_kv[k1 + 1][d0 + 8]);
+                    const uint32_t b0 = shared_pair(&s_probs[group][k0]);
+                    const uint32_t b1 = shared_pair(&s_probs[group][k1]);
+                    ik2::k::mma16816(o_acc[t], a, b0, b1);
+                }
+            }
+            if (tid < 32 && j0 + 32 < count) {
+                const int j_next = j0 + 32 + tid;
+                s_pos[tid] = (j_next < count) ? (sel ? sel[j_next] : j_next) : -1;
+            }
+            __syncthreads();
         }
-        if (tid < 32 && j0 + 32 < count) {
-            const int j_next = j0 + 32 + tid;
-            s_pos[tid] = (j_next < count) ? (sel ? sel[j_next] : j_next) : -1;
-        }
-        __syncthreads();
     }
 
     const float inv_l0 = (2 * tig < per_kv) ? (1.0f / s_l[2 * tig]) : 0.0f;
     const float inv_l1 = (2 * tig + 1 < per_kv) ? (1.0f / s_l[2 * tig + 1]) : 0.0f;
-    for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
+    for (int t = 0, dt = warp; local ? t < 4 : dt < n_dtiles; ++t, dt += 4) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int h_loc = 2 * tig + (i & 1);
             if (h_loc >= per_kv) continue;
             const int head = kv_head * per_kv + h_loc;
-            const int d = dt * 16 + group + (i >> 1) * 8;
+            const int d = (local ? warp * 4 + t : dt) * 16 + group + (i >> 1) * 8;
             const float inv_l = (i & 1) ? inv_l1 : inv_l0;
             const float gate = qg_f32[(size_t(m) * heads + head) * 2 * head_dim + head_dim + d];
             out[(size_t(m) * heads + head) * head_dim + d] = o_acc[t][i] * inv_l * d_sigmoid(gate);
@@ -10567,7 +10677,8 @@ void launch_gemv_q5k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 float* d_y, int M, cudaStream_t s) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        constexpr int rows = 4;
+        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
@@ -10577,13 +10688,168 @@ void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 float* d_y, int M, cudaStream_t s) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        constexpr int rows = 4;
+        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
 // M rows through the arithmetic of launch_gemv: the same kernel shape (split-K warps or a warp per row) and the
 // same per-row reduction order, so row m equals launch_gemv on that row alone, with each weight read once.
+#ifndef STRATA_USE_HIP
+// Match the lane assignment and accumulation order of dot_quant_rows.
+// Each lane shares eight FP32 activations across adjacent output rows.
+template <Quant Q, int NT, int NR>
+__global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t row_bytes,
+                                     const float* __restrict__ x, float* __restrict__ y, int K, int N) {
+    static_assert(Q == QUANT_Q4_K || Q == QUANT_Q5_K || Q == QUANT_Q6_K || Q == QUANT_IQ4_XS);
+    constexpr bool q6 = Q == QUANT_Q6_K;
+    constexpr int block_bytes = q6 ? 210 : Q == QUANT_Q4_K ? 144 : Q == QUANT_Q5_K ? 176 : 136;
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * NR;
+    if (row >= N) return;
+    const int lane = threadIdx.x;
+    const int pair = lane >> 3;
+    const int first = q6 ? 4 * (pair >> 1) + (pair & 1) : 2 * pair;
+    const int at = (lane & 7) * 4;
+    float sum[NR][NT] = {};
+    for (int b = 0; b < K / 256; ++b) {
+        float4 low[NT], high[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float* base = x + size_t(t) * K + b * 256;
+            if constexpr (Q == QUANT_Q5_K) {
+                const float* v = base + lane;
+                low[t] = make_float4(v[0], v[32], v[64], v[96]);
+                high[t] = make_float4(v[128], v[160], v[192], v[224]);
+            } else {
+                const int offset = Q == QUANT_IQ4_XS ? (lane >> 2) * 32 + (lane & 3) * 4 : first * 32 + at;
+                low[t] = *reinterpret_cast<const float4*>(base + offset);
+                high[t] = *reinterpret_cast<const float4*>(base + offset + (q6 ? 64 : Q == QUANT_IQ4_XS ? 16 : 32));
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint8_t* blk = weights + size_t(row + r) * row_bytes + b * block_bytes;
+            if constexpr (Q == QUANT_IQ4_XS) {
+                const int group = lane >> 2;
+                const uint32_t scales = iq_lowbit::ld_u16_aligned2(blk + 2);
+                const int ls = ((blk[4 + group / 2] >> (4 * (group & 1))) & 15) |
+                               (((scales >> (2 * group)) & 3) << 4);
+                const float d = load_half_u8(blk) * float(ls - 32);
+                const uint32_t bits = *reinterpret_cast<const uint32_t*>(blk + 8 + lane * 4);
+                const uint32_t lo = iq_lowbit::pack_iq4nl_4(bits);
+                const uint32_t hi = iq_lowbit::pack_iq4nl_4(bits >> 4);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float dot = packed_dot4(hi, high[t], packed_dot4(lo, low[t]));
+                    sum[r][t] = fmaf(d, dot, sum[r][t]);
+                }
+            } else if constexpr (Q == QUANT_Q5_K) {
+                // Each 176-byte block starts with two half scales and 12 packed scale/min bytes.
+                const uint4 meta = *reinterpret_cast<const uint4*>(blk);
+                const float d = __half2float(__ushort_as_half(meta.x & 0xffff));
+                const float dm = __half2float(__ushort_as_half(meta.x >> 16));
+                const uint8_t high_bits = blk[16 + lane];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int shift = (j & 3) * 8;
+                    const int a = (meta.y >> shift) & 255;
+                    const int bmin = (meta.z >> shift) & 255;
+                    const int packed = (meta.w >> shift) & 255;
+                    const int scale = j < 4 ? a & 63 : (packed & 15) | ((a >> 6) << 4);
+                    const int minval = j < 4 ? bmin & 63 : (packed >> 4) | ((bmin >> 6) << 4);
+                    const int nibble = (blk[48 + (j / 2) * 32 + lane] >> (4 * (j & 1))) & 15;
+                    const float weight = fmaf(d * scale, float(nibble | (((high_bits >> j) & 1) << 4)), -dm * minval);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const float4 v = j < 4 ? low[t] : high[t];
+                        const float val = j % 4 == 0 ? v.x : j % 4 == 1 ? v.y : j % 4 == 2 ? v.z : v.w;
+                        sum[r][t] = fmaf(weight, val, sum[r][t]);
+                    }
+                }
+            } else if constexpr (q6) {
+                const int half = lane >> 4, sub = pair & 1;
+                const auto* lo = reinterpret_cast<const uint16_t*>(blk + 64 * half + 32 * sub + at);
+                const auto* hi = reinterpret_cast<const uint16_t*>(blk + 128 + 32 * half + at);
+                const uint32_t bits = lo[0] | (uint32_t(lo[1]) << 16);
+                const uint32_t tops = (hi[0] | (uint32_t(hi[1]) << 16)) >> (sub * 2);
+                const uint32_t a = __vsub4((bits & 0x0f0f0f0fu) | ((tops & 0x03030303u) << 4), 0x20202020u);
+                const uint32_t c = __vsub4(((bits >> 4) & 0x0f0f0f0fu) | (tops & 0x30303030u), 0x20202020u);
+                const auto* scales = reinterpret_cast<const int8_t*>(blk + 192) + 2 * first + (at >> 4);
+                const float d = load_half_u8(blk + 208);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float u = packed_dot4(a, low[t]);
+                    const float v = packed_dot4(c, high[t]);
+                    sum[r][t] = fmaf(d, fmaf(float(scales[0]), u, float(scales[4]) * v), sum[r][t]);
+                }
+            } else {
+                const uint32_t bits = *reinterpret_cast<const uint32_t*>(blk + 16 + 4 * lane);
+                const uint8_t* sc = blk + 4;
+                int sl, ml, sh, mh;
+                if (pair < 2) {
+                    sl = sc[first] & 63;
+                    ml = sc[first + 4] & 63;
+                    sh = sc[first + 1] & 63;
+                    mh = sc[first + 5] & 63;
+                } else {
+                    sl = (sc[first + 4] & 15) | ((sc[first - 4] >> 6) << 4);
+                    ml = (sc[first + 4] >> 4) | ((sc[first] >> 6) << 4);
+                    sh = (sc[first + 5] & 15) | ((sc[first - 3] >> 6) << 4);
+                    mh = (sc[first + 5] >> 4) | ((sc[first + 1] >> 6) << 4);
+                }
+                const float d = load_half_u8(blk), dm = load_half_u8(blk + 2);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float4 u = low[t], v = high[t];
+                    float acc = fmaf(d * sl, packed_dot4(bits & 0x0f0f0f0fu, u), sum[r][t]);
+                    acc = fmaf(d * sh, packed_dot4((bits >> 4) & 0x0f0f0f0fu, v), acc);
+                    acc = fmaf(-dm * ml, ((u.x + u.y) + u.z) + u.w, acc);
+                    sum[r][t] = fmaf(-dm * mh, ((v.x + v.y) + v.z) + v.w, acc);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float value = warp_reduce_sum(sum[r][t]);
+            if (lane == 0) y[size_t(t) * N + row + r] = value;
+        }
+    }
+}
+
+bool launch_verify_k_rows(const TensorView& tv, const float* x, float* y, int M, cudaStream_t stream) {
+    const int K = tv.width, N = tv.rows;
+    if (N <= 1024 || N % 4 || K % 256 || (reinterpret_cast<uintptr_t>(x) & 15) ||
+        (reinterpret_cast<uintptr_t>(tv.data) & 3) || (tv.row_bytes & 3)) return false;
+    if (tv.type != QUANT_Q6_K && tv.type != QUANT_Q4_K && tv.type != QUANT_Q5_K && tv.type != QUANT_IQ4_XS) return false;
+    if (tv.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(tv.data) | tv.row_bytes) & 15)) return false;
+    with_exact_token_count_2_8(M, [&](auto nt) {
+        constexpr int NT = decltype(nt)::value;
+        const dim3 threads(32, 4);
+        if (tv.type == QUANT_Q4_K) {
+            verify_k_rows_kernel<QUANT_Q4_K, NT, 2><<<(N + 7) / 8, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else if (tv.type == QUANT_IQ4_XS) {
+            verify_k_rows_kernel<QUANT_IQ4_XS, NT, 2><<<(N + 7) / 8, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else if (tv.type == QUANT_Q5_K) {
+            verify_k_rows_kernel<QUANT_Q5_K, NT, 2><<<(N + 7) / 8, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else if (N >= 16384 && NT <= 6) {
+            verify_k_rows_kernel<QUANT_Q6_K, NT, 1><<<(N + 3) / 4, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        } else {
+            verify_k_rows_kernel<QUANT_Q6_K, NT, 4><<<(N + 15) / 16, threads, 0, stream>>>(
+                tv.data, tv.row_bytes, x, y, K, N);
+        }
+    });
+    return true;
+}
+#endif
+
 void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, int M, cudaStream_t s) {
     const int N = tv.rows;
     const int K = tv.width;
@@ -10910,7 +11176,9 @@ struct GpuModel::Impl {
     cudaGraphExec_t doorbell_verify_graph[2][kMaxVerifyTokens + 1] = {};
     cudaGraphExec_t slab_decode_graph[2] = {};
     cudaGraphExec_t slab_verify_graph[2][kMaxVerifyTokens + 1] = {};
-    cudaGraphExec_t mtp_graph_exec[kGemvMaxTokens + 1] = {};
+    // A captured graph embeds the number of proxy rows to score.
+    int draft_vocab_limit = 0;
+    cudaGraphExec_t mtp_graph_exec[2][kGemvMaxTokens + 1] = {};
     uint64_t mtp_warm_gen[kGemvMaxTokens + 1] = {};
     struct DraftPick {
         int id;
@@ -11156,6 +11424,7 @@ struct GpuModel::Impl {
     GpuBuf d_emb_stage, d_iota;
     uint8_t* h_emb_stage = nullptr;
     size_t h_emb_stage_bytes = 0;
+    cudaEvent_t emb_stage_done = nullptr;
     int iota_cap = 0;
     TensorView output_w;
     GpuMixer head_mixer;
@@ -11187,6 +11456,11 @@ struct GpuModel::Impl {
     int kv_mapped_ctx = 0;
     int kv_floor_ctx = 0;
     bool in_prefill_mode = false;
+    bool retain_short = false;
+    const bool compact_mtp = env_flag("TINTERO_QWEN4_COMPACT_MTP");
+    const bool retain_graphs = env_flag("TINTERO_QWEN4_RETAIN_SHORT");
+    const bool favor_request = env_flag("TINTERO_QWEN4_REQUEST_VICTIMS");
+    uint32_t request_start = 0;
     int alloc_scratch_M = 0;
 
     // Split hit/miss MoE overlap & opt-in cold-expert pruning knobs
@@ -11249,7 +11523,8 @@ struct GpuModel::Impl {
     GpuBuf d_logits;
     GpuBuf d_dequant_ws;
     GpuBuf d_dense_stage;
-    GpuBuf d_win_res;
+    GpuBuf d_win_res, d_win_df_taps;
+    const bool df_window_opt = env_flag("TINTERO_QWEN4_DFLASH_PREFILL_WINDOW");
     GpuBuf d_win_tokens;
     GpuBuf d_win_hidden_q8, d_win_hidden_ds, d_win_hidden_half;
     GpuBuf d_win_scatter, d_win_exp_ids, d_win_exp_w;
@@ -11395,6 +11670,7 @@ struct GpuModel::Impl {
         check_cuda(cudaStreamCreate(&stream), "create stream");
         check_cuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "create copy stream");
         check_cuda(cudaStreamCreateWithFlags(&qsa_stream, cudaStreamNonBlocking), "create qsa stream");
+        check_cuda(cudaEventCreateWithFlags(&emb_stage_done, cudaEventDisableTiming), "create embedding staging event");
         check_cuda(cudaEventCreateWithFlags(&route_ready_ev, cudaEventDisableTiming), "create route_ready_ev");
         check_cuda(cudaEventCreateWithFlags(&route_d2h_ev, cudaEventDisableTiming), "create route_d2h_ev");
         check_cuda(cudaEventCreateWithFlags(&upload_done_ev, cudaEventDisableTiming), "create upload_done_ev");
@@ -11473,11 +11749,12 @@ struct GpuModel::Impl {
             if (env_flag_default_on("TINTERO_QWEN4_SUFFIX_SNAPS") && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT")) {
                 int max_extra = 2;
                 if (const char* v = std::getenv("TINTERO_QWEN4_SUFFIX_MAX_EXTRA"); v && *v) {
-                    max_extra = std::clamp(std::atoi(v), 1, kMaxMtpSteps - 1);
+                    const int limit = is_sm89() && !verify_decode_math ? kMaxVerifyTokens - 1 : kMaxMtpSteps;
+                    max_extra = std::clamp(std::atoi(v), 1, limit - 1);
                 }
                 suffix_snaps = 1 + max_extra;
             }
-            mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxMtpSteps);
+            mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxVerifyTokens - 1);
         }
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
@@ -11938,6 +12215,15 @@ struct GpuModel::Impl {
             }
         }
 
+        if (active_draft_proxy && !draft_size) {
+            if (const char* v = std::getenv("TINTERO_QWEN4_DRAFT_VOCAB")) {
+                char* end = nullptr;
+                const long rows = std::strtol(v, &end, 10);
+                if (*end == 0 && rows > active_draft_proxy->k_cand && rows < active_draft_proxy->vocab)
+                    draft_vocab_limit = static_cast<int>(rows);
+            }
+        }
+
         if (draft_size) {
             if (!active_draft_proxy) throw std::runtime_error("Qwen4 draft vocabulary proxy unavailable");
             d_fifo_tmp.alloc(fifo_scratch);
@@ -12045,11 +12331,53 @@ struct GpuModel::Impl {
             d_slab_updates.alloc(size_t(kMaxSlabUpdates) * sizeof(SlabUpdate));
         }
 
+        verify_snap_slots = has_dflash ? df_max_n : mtp_snap_slots;
+        max_idx_k_cap = max_idx_k;
+        max_idx_q_cap = max_idx_q;
+        try {
+            alloc_startup_scratch(min_pool_size, max_sel_pos);
+        } catch (const GpuAllocationFailure& failure) {
+            // The desktop can consume VRAM while experts are being staged on the host.
+            // Retry once, keeping the buffers that already fit and the per-pool floors.
+            const size_t available = shrinkable_pool_bytes();
+            if (!available) throw;
+            cudaGetLastError();
+            const size_t reclaim = std::min(available, failure.requested + vram_headroom);
+            shrink_vram_pools(reclaim);
+            std::fprintf(stderr, "qwen4: retrying startup scratch after reclaiming %.1f MiB from experts\n",
+                         double(available - shrinkable_pool_bytes()) / (1 << 20));
+            alloc_startup_scratch(min_pool_size, max_sel_pos);
+        }
+
+        if (elastic_enabled || kv_mode != KvMode::F16) {
+            size_t kv_b = 0;
+            for (const GpuLayer& L : layers) {
+                if (!L.is_recurrent) {
+                    kv_b += L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
+                }
+            }
+            std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
+                         kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
+                         kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
+        }
+
+        if (!token_embd.on_gpu) {
+            d_emb_stage.alloc(size_t(kMaxVerifyTokens) * token_embd.row_bytes);
+            std::vector<int> iota(kMaxVerifyTokens);
+            for (int i = 0; i < kMaxVerifyTokens; ++i) iota[i] = i;
+            d_iota.alloc(size_t(kMaxVerifyTokens) * sizeof(int));
+            check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
+            iota_cap = kMaxVerifyTokens;
+        }
+        layer_lora_gen.assign(layers.size(), 0);
+        reset();
+    }
+
+    void alloc_startup_scratch(int min_pool_size, int max_sel_pos) {
         const int M_init = (elastic_enabled && cache.total_rows > 0) ? kMaxVerifyTokens : std::max(prefill_chunk, kMaxVerifyTokens);
         const int ch = streams * width;
 
         if (has_mtp || has_dflash) {
-            verify_snap_slots = has_dflash ? df_max_n : mtp_snap_slots;
             if (has_any_ple) d_ple_prev_first.alloc(size_t(verify_snap_slots) * d_ple_prev.bytes);
             const int ssm_ch_alloc = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
             for (GpuLayer& L : layers) {
@@ -12065,12 +12393,13 @@ struct GpuModel::Impl {
         }
         if (has_mtp) {
             const size_t rows = static_cast<size_t>(std::max(prefill_chunk, kMaxVerifyTokens));
-            d_last_residual.alloc(rows * ch * sizeof(float));
+            // Keep the MTP history across mode changes. The two work buffers can follow the active row count.
+            if (!compact_mtp) d_last_residual.alloc(rows * ch * sizeof(float));
             d_verify_residual.alloc(size_t(kMaxVerifyTokens) * ch * sizeof(float));
             d_mtp_h.alloc(rows * ch * sizeof(float));
             d_mtp_h.zero(stream);
             d_mtp_chain_h.alloc(size_t(ch) * sizeof(float));
-            d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
+            if (!compact_mtp) d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
             d_draft_id.alloc(sizeof(int));
             d_draft_pick.alloc(sizeof(DraftPick));
             if (layers[n_layers].pool_size > 0) {
@@ -12173,32 +12502,7 @@ struct GpuModel::Impl {
             d_row_updates.alloc(size_t(2) * n_experts * sizeof(int2));
         }
 
-        max_idx_k_cap = max_idx_k;
-        max_idx_q_cap = max_idx_q;
         alloc_activation_scratch(M_init);
-
-        if (elastic_enabled || kv_mode != KvMode::F16) {
-            size_t kv_b = 0;
-            for (const GpuLayer& L : layers) {
-                if (!L.is_recurrent) {
-                    kv_b += L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
-                }
-            }
-            std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
-                         kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
-                         kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
-        }
-
-        if (!token_embd.on_gpu) {
-            d_emb_stage.alloc(size_t(kMaxVerifyTokens) * token_embd.row_bytes);
-            std::vector<int> iota(kMaxVerifyTokens);
-            for (int i = 0; i < kMaxVerifyTokens; ++i) iota[i] = i;
-            d_iota.alloc(size_t(kMaxVerifyTokens) * sizeof(int));
-            check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
-            iota_cap = kMaxVerifyTokens;
-        }
-        layer_lora_gen.assign(layers.size(), 0);
-        reset();
     }
 
     int max_idx_k_cap = 256;
@@ -12401,6 +12705,10 @@ struct GpuModel::Impl {
         const int ssm_ch = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
         const int ssm_vw = ssm_val_heads * ssm_dim;
 
+        if (has_mtp && compact_mtp) {
+            d_last_residual.alloc(size_t(M) * ch * sizeof(float));
+            d_mtp_cat.alloc(size_t(M) * 2 * ch * sizeof(float));
+        }
         d_tokens.alloc(size_t(M) * sizeof(int));
         d_residual.alloc(size_t(M) * ch * sizeof(float));
         d_norm.alloc(size_t(M) * ch * sizeof(float));
@@ -12453,6 +12761,7 @@ struct GpuModel::Impl {
     void release_prefill_scratch() {
         destroy_graphs();
         d_win_res.free();
+        d_win_df_taps.free();
         d_win_tokens.free();
         d_win_hidden_q8.free();
         d_win_hidden_ds.free();
@@ -12515,6 +12824,10 @@ struct GpuModel::Impl {
     void shrink_activation_scratch(int M) {
         if (alloc_scratch_M <= M) return;
         destroy_graphs();
+        if (has_mtp && compact_mtp) {
+            d_last_residual.free();
+            d_mtp_cat.free();
+        }
         d_tokens.free();
         d_residual.free();
         d_norm.free();
@@ -12558,13 +12871,34 @@ struct GpuModel::Impl {
         alloc_activation_scratch(M);
     }
 
+    bool window_supported() const {
+        return !has_dflash || (df_window_opt && elastic_enabled && df_window > 0 && image_prompt.images.empty());
+    }
+
+    // Only the last sliding window survives in the draft KV ring. Round
+    // down to preserve the original GEMM shapes, including a partial tail.
+    int first_draft_chunk(int W) const {
+        return has_dflash ? (std::max(0, W - df_window) / prefill_chunk) * prefill_chunk : W;
+    }
+
+    size_t draft_window_bytes(int W) const {
+        return size_t(W - first_draft_chunk(W)) * df_n_taps * width * sizeof(float);
+    }
+
+    bool fuse_window_residual(int W) const {
+        return is_sm89() && elastic_enabled && width == 2048 && W <= kDefaultPrefillWindow &&
+               W > prefill_chunk && window_supported() && cache.total_rows > 0;
+    }
+
     void enter_prefill_mode(int W, int M) {
         if (M <= kMaxVerifyTokens) return;
-        const size_t need_win = (W > prefill_chunk && !has_dflash)
-            ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + (size_t(384) << 20)) : 0;
+        const size_t need_win = (W > prefill_chunk && window_supported())
+            ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + draft_window_bytes(W) + (size_t(384) << 20)) : 0;
+        const size_t mtp_row = has_mtp && compact_mtp ? size_t(3) * streams * width * sizeof(float) : 0;
         const size_t need_act = (alloc_scratch_M < M)
-            ? size_t(M) * (size_t(380) << 10) + lora_scratch_bytes(M) : 0;
-        const size_t need_extra = need_win + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
+            ? size_t(M) * ((size_t(380) << 10) + mtp_row) + lora_scratch_bytes(M) : 0;
+        const size_t updates = fuse_window_residual(W) ? size_t(W) * (width + streams) * sizeof(float) : 0;
+        const size_t need_extra = need_win + updates + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -12574,6 +12908,10 @@ struct GpuModel::Impl {
                 }
             }
         }
+        // Keeping a small first chunk avoids recapturing the decode graphs on every request.
+        retain_short = retain_graphs && W == M && M <= 64 && pos == 0 &&
+                       host_store.all_in_ram && elastic_enabled && cache.total_rows > 0 &&
+                       sequences.size() <= 1 && has_mtp && !has_dflash && !zero_copy_slabs_ready;
         alloc_activation_scratch(M);
         in_prefill_mode = true;
     }
@@ -12599,13 +12937,19 @@ struct GpuModel::Impl {
         }
         check_cuda(cudaStreamSynchronize(stream), "sync before decode mode");
         flush_win_offs_to_prefill_freq();
-        release_prefill_scratch();
-        shrink_activation_scratch(decode_scratch_rows());
+        size_t remain = 0, cap = 0;
+        const bool retain = retain_short && alloc_scratch_M <= 64 &&
+            cudaMemGetInfo(&remain, &cap) == cudaSuccess && remain >= (size_t(448) << 20);
+        retain_short = false;
+        if (!retain) {
+            release_prefill_scratch();
+            shrink_activation_scratch(decode_scratch_rows());
+        }
         grow_vram_pools();
         if (zero_copy_slabs_ready) {
             fill_free_vram_rows_from_host();
             sync_d_row_of_full();
-        } else {
+        } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
             warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
         }
     }
@@ -12668,9 +13012,21 @@ struct GpuModel::Impl {
         kv_mapped_ctx = target_ctx;
     }
 
-    void shrink_kv_to_floor() {
+    void replace_prefix(int prompt_tokens) {
+        // The protocol has restored the shared rows and discarded the old prompt.
+        // Reuse checkpoint allocations, but stop pinning KV for obsolete positions.
+        for (auto& state : prefix_states) state.position = -1;
+        // Without max_tokens the server permits the entire remaining context.
+        // Leave one KV growth unit beyond the prompt at most. Decode maps more on demand.
+        if (!elastic_enabled) return;
+        const int live = std::max(pos, prompt_tokens);
+        const int spare = std::min(max_ctx - live, kv_floor_ctx - live % kv_floor_ctx);
+        shrink_kv_to_floor(live + spare);
+    }
+
+    void shrink_kv_to_floor(int required = 0) {
         if (!elastic_enabled || kv_mapped_ctx <= kv_floor_ctx) return;
-        int min_ctx = kv_floor_ctx;
+        int min_ctx = std::max(kv_floor_ctx, required);
         for (const auto& ps : prefix_states) {
             if (ps.position > min_ctx) min_ctx = ps.position;
         }
@@ -12691,6 +13047,8 @@ struct GpuModel::Impl {
                 L.d_pooled_keys.resize(size_t(pools) * L.index_dim * sizeof(__half));
             }
         }
+        if (cache.trace_every)
+            std::fprintf(stderr, "qwen4 kv shrink: %d -> %d tokens\n", kv_mapped_ctx, min_ctx);
         kv_mapped_ctx = min_ctx;
         if (cache.total_rows > 0) grow_vram_pools();
     }
@@ -12709,8 +13067,10 @@ struct GpuModel::Impl {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
         }
-        for (auto& exec : mtp_graph_exec) {
-            if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+        for (auto& variants : mtp_graph_exec) {
+            for (auto& exec : variants) {
+                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+            }
         }
         for (auto& g : mtp_warm_gen) g = 0;
     }
@@ -12726,6 +13086,7 @@ struct GpuModel::Impl {
         ple_file.close();
         if (h_ple_idx) cudaFreeHost(h_ple_idx);
         if (h_ple_emb) cudaFreeHost(h_ple_emb);
+        if (emb_stage_done) cudaEventDestroy(emb_stage_done);
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_route_ids) cudaFreeHost(h_route_ids);
         if (h_route_w) cudaFreeHost(h_route_w);
@@ -13066,7 +13427,41 @@ struct GpuModel::Impl {
         if (state.position < 0) throw std::logic_error("Qwen4 GPU: no saved prefix to restore");
         ensure_kv_capacity(state.position);
         copy_prefix(state.data, false);
-        pos = state.position;
+        return resume_prefix(state.position);
+    }
+
+    std::vector<uint8_t> save_window_state(int position) {
+        if (position != pos || combine_pending || verifying || !mtp_backlog.empty())
+            throw std::logic_error("Qwen4 GPU: invalid prefix window boundary");
+        std::vector<uint8_t> data(prefix_state_bytes());
+        size_t offset = 0;
+        prefix_buffers([&](void* live, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(data.data() + offset, live, bytes, cudaMemcpyDeviceToHost, stream),
+                       "save prefix window");
+            offset += bytes;
+        });
+        check_cuda(cudaStreamSynchronize(stream), "finish saving prefix window");
+        return data;
+    }
+
+    int restore_window_state(int position, const std::vector<uint8_t>& data) {
+        if (position <= 0 || position > pos || data.size() != prefix_state_bytes())
+            throw std::logic_error("Qwen4 GPU: invalid prefix window state");
+        ensure_kv_capacity(position);
+        size_t offset = 0;
+        prefix_buffers([&](void* live, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(live, data.data() + offset, bytes, cudaMemcpyHostToDevice, stream),
+                       "restore prefix window");
+            offset += bytes;
+        });
+        check_cuda(cudaStreamSynchronize(stream), "finish restoring prefix window");
+        return resume_prefix(position);
+    }
+
+    int resume_prefix(int position) {
+        pos = position;
         d_pos_dirty = true;
         combine_pending = false;
         invalidate_hidden_cache();
@@ -13148,6 +13543,7 @@ struct GpuModel::Impl {
     }
 
     void reset() {
+        request_start = cache.call;
         image_prompt = {};
         combine_pending = false;
         mtp_backlog.clear();
@@ -13247,9 +13643,28 @@ struct GpuModel::Impl {
         return d_dequant_ws.ptr;
     }
 
+    bool wide_verify(int M) const {
+        return verifying && has_mtp && !verify_from_batch && verify_snap_slots > kMaxMtpSteps &&
+               M > kGemvMaxTokens && M <= kMaxVerifyTokens;
+    }
+
     void dense_base_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
+        if (wide_verify(M) && tv.on_gpu) {
+            // Keep both groups on multi-row GEMV even for nine rows (4 + 5).
+            const int first = M / 2;
+            for (int off : {0, first}) {
+                const int rows = off ? M - first : first;
+                launch_linear(cublas, tv, d_x + off * tv.width, d_y + off * tv.rows, rows,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(rows), cc_major,
+                              &d_small_q8, &d_small_ds, is_sm89());
+            }
+            return;
+        }
         const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
         if (exact_rows && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu) {
+#ifndef STRATA_USE_HIP
+            if (verifying && is_sm89() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
+#endif
             launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream);
             return;
         }
@@ -13320,6 +13735,8 @@ struct GpuModel::Impl {
 
     // Batched decode of independent sequences: products of M rows through the single-token kernels' arithmetic
     // (each row bit-identical to its own M = 1 product), reading each weight once for all rows.
+    const bool suffix_state_only = env_flag("TINTERO_QWEN4_SUFFIX_STATE_ONLY");
+    const bool verify_decode_math = env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
     bool exact_rows = false;
 
     void run_mixer_read(const GpuMixer& mx, int M) {
@@ -13830,7 +14247,7 @@ struct GpuModel::Impl {
                                          (L.ssm_out.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q6_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)) ||
                                          (L.ssm_out.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)))));
-            const bool fuse_ssm_out_q8 = dense_opt_qfuse(is_sm89()) && tensor_cores && cc_major >= 8 &&
+            const bool fuse_ssm_out_q8 = !exact_rows && dense_opt_qfuse(is_sm89()) && tensor_cores && cc_major >= 8 &&
                                          M >= 2 && M <= kGemvMaxTokens && ssm_dim == 128 && ssm_out_dp4a;
             if (fuse_ssm_out_q8) {
                 const int s_blks = M * (L.ssm_out.width >> 5);
@@ -13906,17 +14323,24 @@ struct GpuModel::Impl {
             const int N = L.idx_q_proj.rows;
             const int K = L.idx_q_proj.width;
             const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
-            for (int off = 0; off < M; off += kGemvMaxTokens) {
-                const int cnt = std::min(kGemvMaxTokens, M - off);
-                dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
-                    with_token_count(cnt, [&](auto nt) {
-                        gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<N, dim3(32, nwarps), 0, qs>>>(
-                            L.idx_q_proj.data, L.idx_q_proj.row_bytes,
-                            d_hidden.as<float>() + size_t(off) * K,
-                            d_idx_q.as<float>() + size_t(off) * N,
-                            K, N, cnt, d_pos.as<int>(), M, L.pool_size, L.top_pools);
+            // Match eager verification when the index query uses Q8 activations.
+            if ((M <= kGemvMaxTokens || wide_verify(M)) && tensor_cores && cc_major >= 8 && L.idx_q_proj.type == QUANT_Q8_0 &&
+                K % 256 == 0 && L.idx_q_proj.on_gpu) {
+                if (qs == stream) dense_linear(L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M);
+                else launch_hidden_proj_on_qs(L.idx_q_proj, d_idx_q.as<float>());
+            } else {
+                for (int off = 0; off < M; off += kGemvMaxTokens) {
+                    const int cnt = std::min(kGemvMaxTokens, M - off);
+                    dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
+                        with_token_count(cnt, [&](auto nt) {
+                            gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<N, dim3(32, nwarps), 0, qs>>>(
+                                L.idx_q_proj.data, L.idx_q_proj.row_bytes,
+                                d_hidden.as<float>() + size_t(off) * K,
+                                d_idx_q.as<float>() + size_t(off) * N,
+                                K, N, cnt, d_pos.as<int>(), M, L.pool_size, L.top_pools);
+                        });
                     });
-                });
+                }
             }
             qsa_q_norm_rope_kernel<<<dim3(L.index_heads, M), 32, 0, qs>>>(
                 d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
@@ -14012,6 +14436,22 @@ struct GpuModel::Impl {
         }
     }
 
+    int update_prefill_pools(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
+        const int pools = (start_pos_host + M) / L.pool_size;
+        const int completed = pools - start_pos_host / L.pool_size;
+        if (is_sm89() && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
+            qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
+                d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
+                L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);
+        } else {
+            qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
+                d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
+                L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), M, eps,
+                snap_verifying(M) ? L.d_pool_sum_first.as<float>() : nullptr);
+        }
+        return pools;
+    }
+
     // FP16 tensor-core / Split-KV attention for a multi-token chunk. The keys, values, queries and index keys
     // of the chunk are already computed. Returns false when the layer needs the FP32 kernels.
     bool run_attention_mma(GpuLayer& L, int M, int start_pos_host, bool graph_mode = false,
@@ -14055,11 +14495,7 @@ struct GpuModel::Impl {
             launch_qsa_small_m(L, M, start_pos_host, graph_mode, selected_stride,
                                sel_buf, vis_buf, usesel_buf, pscores_buf, stream, false);
         } else {
-            qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
-                d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-                L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), M, eps,
-                snap_verifying(M) ? L.d_pool_sum_first.as<float>() : nullptr);
-            const int pools = (start_pos_host + M) / L.pool_size;
+            const int pools = update_prefill_pools(L, M, start_pos_host, graph_mode);
             if (pools > L.top_pools) {
                 dense_linear(L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M);
                 qsa_q_norm_rope_kernel<<<dim3(L.index_heads, M), 32, 0, stream>>>(
@@ -14102,7 +14538,7 @@ struct GpuModel::Impl {
         }
 
         if (use_splitkv) {
-            const int n_splits = (M >= 2 && M <= kGemvMaxTokens)
+            const int n_splits = exact_rows ? kAttnSplitKVMax : (M >= 2 && (M <= kGemvMaxTokens || wide_verify(M)))
                 ? std::clamp(96 / (2 * attn_kv_heads), 1, kAttnSplitKVMax)
                 : std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
             const size_t slots = rows * size_t(n_splits);
@@ -14119,7 +14555,7 @@ struct GpuModel::Impl {
                     sel_buf.as<int>(), vis_buf.as<int>(), usesel_buf.as<int>(),
                     partm_buf.as<float>(), partl_buf.as<float>(), parto_buf.as<float>(),
                     attn_heads, attn_kv_heads, selected_stride, n_splits);
-                const bool fuse_attn_o_q8 = dense_opt_qfuse(is_sm89()) && attn_in_q8_out != nullptr &&
+                const bool fuse_attn_o_q8 = !exact_rows && dense_opt_qfuse(is_sm89()) && attn_in_q8_out != nullptr &&
                                             tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens &&
                                             L.attn_o.on_gpu && L.attn_o.type == QUANT_Q8_0 &&
                                             (L.attn_o.width == attn_heads * 256) && (L.attn_o.width % 256 == 0);
@@ -14151,6 +14587,16 @@ struct GpuModel::Impl {
                         d_chunk_visible.as<int>(), d_attn_in.as<float>(),
                         M, attn_heads, attn_kv_heads, attn_head_dim);
                 } else {
+                    if constexpr (KV == KvMode::Q8) {
+                        if (is_sm89() && attn_head_dim == 256) {
+                            attn_flash_mma_kernel<KV, true><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
+                                d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
+                                L.d_k_scales.ptr, L.d_v_scales.ptr,
+                                d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
+                                d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
+                            return;
+                        }
+                    }
                     attn_flash_mma_kernel<KV><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
                         d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                         L.d_k_scales.ptr, L.d_v_scales.ptr,
@@ -14183,9 +14629,8 @@ struct GpuModel::Impl {
                                    cudaMemcpyDeviceToDevice, stream), "keep pooled-key sum");
     }
 
-    // Normalise, rotate and store the keys and values of M tokens of the selected sequence, and normalise and
-    // rotate their queries in place. Token m sits at position d_pos + m.
-    void store_kv_rope_q(GpuLayer& L, int M, float* k, const float* v, float* qg) {
+    // Store keys and values for positions d_pos through d_pos + M - 1.
+    void store_kv(GpuLayer& L, int M, float* k, const float* v) {
         if (kv_mode == KvMode::Q4) {
             attn_k_store_chunk_q4_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
                 k, v, L.d_k_norm, d_rope_freq.as<float>(),
@@ -14204,7 +14649,10 @@ struct GpuModel::Impl {
                 L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
                 attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
         }
+    }
 
+    void store_kv_rope_q(GpuLayer& L, int M, float* k, const float* v, float* qg) {
+        store_kv(L, M, k, v);
         attn_q_norm_rope_chunk_kernel<<<dim3(attn_heads, M), 32, 0, stream>>>(
             qg, L.d_q_norm, d_rope_freq.as<float>(),
             attn_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
@@ -14317,7 +14765,7 @@ struct GpuModel::Impl {
     }
 
     void run_attention(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
-        const bool use_qsa_stream = dense_opt_qsa_stream(is_sm89()) && qsa_stream != nullptr &&
+        const bool use_qsa_stream = !exact_rows && dense_opt_qsa_stream(is_sm89()) && qsa_stream != nullptr &&
                                     M >= 2 && M <= kGemvMaxTokens && L.pool_size > 0 &&
                                     attention_mma_fits(L) && attention_splitkv_fits() &&
                                     L.idx_k_proj.on_gpu && L.idx_q_proj.on_gpu &&
@@ -14472,7 +14920,11 @@ struct GpuModel::Impl {
                                   (M <= kMaxVerifyTokens) && (h_doorbell != nullptr) && (L.id < kMaxDoorbellLayers);
         // A cache-mode graph runs the hit pass alone, so its arithmetic is that of a step
         // without misses on the host-driven path.
-        const bool use_overlap = !use_slab && !use_doorbell && cached && !expert_lora && !batch_verify && (M <= kMaxVerifyTokens) &&
+        // The split hit/miss path uses GEMV. Keep the resident prefill arithmetic
+        // when a short chunk is already large enough for tensor cores.
+        const bool prefill_mma = !verifying && !batch_decode && !batch_verify && !cold_prune &&
+                                 tensor_cores && M >= moe_mma_min_m(L.down_exps.type);
+        const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !expert_lora && !batch_verify && (M <= kMaxVerifyTokens) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
         const bool use_grouped_overlap = grouped_moe && !batch_decode && !batch_verify && !graph_rows && !cold_prune && (M >= 2) && (M <= kMaxVerifyTokens) &&
@@ -14499,7 +14951,7 @@ struct GpuModel::Impl {
                 dense_linear(tv, x, y, M);
             }
         };
-        const bool fuse_router_shexp = !batch_decode && !batch_verify && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kGemvMaxTokens &&
+        const bool fuse_router_shexp = !batch_decode && !batch_verify && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kGemvMaxTokens &&
                                        L.gate_inp.on_gpu && L.gate_inp_shexp.on_gpu &&
                                        L.gate_inp.type == L.gate_inp_shexp.type &&
                                        L.gate_inp.width == L.gate_inp_shexp.width &&
@@ -14538,14 +14990,14 @@ struct GpuModel::Impl {
                 d_round_all_experts.as<int>() + size_t(L.id) * kMaxMoePlanSlots,
                 d_moe_plan.as<MoeLayerPlan>(), static_cast<int>(count));
         } else if (use_doorbell) {
-            moe_plan_hits_doorbell_kernel<<<1, 64, 0, stream>>>(
+            moe_plan_hits_doorbell_kernel<<<1, doorbell_threads(count), 0, stream>>>(
                 d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(),
                 d_round_all_experts.as<int>() + size_t(L.id) * kMaxMoePlanSlots,
                 d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id],
                 d_round_seq.as<uint32_t>(), static_cast<int>(count));
         } else if (use_overlap) {
             if (use_grouped_overlap) {
-                moe_plan_hits_doorbell_kernel<<<1, 64, 0, stream>>>(
+                moe_plan_hits_doorbell_kernel<<<1, doorbell_threads(count), 0, stream>>>(
                     d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(), nullptr,
                     d_moe_plan.as<MoeLayerPlan>(), nullptr, nullptr, static_cast<int>(count));
             } else {
@@ -14583,7 +15035,7 @@ struct GpuModel::Impl {
         if (!fuse_router_shexp) {
             project(L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>());
         }
-        if ((M == 1 || batch_decode) && !L.gate_shexp.lora && !L.up_shexp.lora &&
+        if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
             L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
             const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
             dispatch_quant(L.gate_shexp.type, [&](auto tag) {
@@ -14600,7 +15052,7 @@ struct GpuModel::Impl {
                             d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim, M);
                 });
             });
-        } else if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
                    !L.gate_shexp.lora && !L.up_shexp.lora &&
                    L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
                    L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
@@ -14608,8 +15060,9 @@ struct GpuModel::Impl {
                    ((reinterpret_cast<uintptr_t>(L.gate_shexp.data) & 3) == 0) &&
                    ((reinterpret_cast<uintptr_t>(L.up_shexp.data) & 3) == 0)) {
             ensure_hidden_q8(M);
-            for (int off = 0; off < M; off += kGemvMaxTokens) {
-                const int cnt = std::min(kGemvMaxTokens, M - off);
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
                 if (cnt >= 2) {
                     with_exact_token_count_2_8(cnt, [&](auto nt) {
                         shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
@@ -14632,11 +15085,12 @@ struct GpuModel::Impl {
             const int n_sh = M * sh_ff_dim;
             swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
         }
-        if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
             !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
-            for (int off = 0; off < M; off += kGemvMaxTokens) {
-                const int cnt = std::min(kGemvMaxTokens, M - off);
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
                 if (cnt >= 2) {
                     with_exact_token_count_2_8(cnt, [&](auto nt) {
                         shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
@@ -14658,11 +15112,13 @@ struct GpuModel::Impl {
         const uint8_t* up_exps_data = L.moe_fused ? (gate_tv.data + size_t(ff_dim) * gate_tv.row_bytes) : up_tv.data;
         // Gate/up read RMSNorm'd hidden (well-conditioned for Q8_1 __dp4a, already quantized for Q8_0 shexp).
         // Down stays in exact FP32 to avoid quantizing outlier-heavy post-SwiGLU activations.
-        const bool iq_dp4a_gate_up = !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+        // Single-row resident decode uses the unquantized hidden vector.
+        const bool allow_moe_q8 = !exact_rows && !env_flag("TINTERO_QWEN4_MOE_FP16");
+        const bool iq_dp4a_gate_up = !batch_decode && M >= 2 && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                      (width % 256 == 0) && gate_tv.type == up_tv.type &&
                                      (iq_lowbit::is_type(gate_tv.type) ||
                                       (is_iq_dp4a_type(gate_tv.type) && dense_k_q8_enabled(width)));
-        const bool q4k_dp4a_gate_up = !batch_decode && (M >= 2) && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+        const bool q4k_dp4a_gate_up = !batch_decode && (M >= 2) && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                       (L.down_exps.type == QUANT_Q4_K || dense_k_q8_enabled(width));
 
@@ -14708,10 +15164,10 @@ struct GpuModel::Impl {
                     });
                 }
                 const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
                                         is_iq_dp4a_type(L.down_exps.type);
                 const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
                                          L.down_exps.type == QUANT_Q4_K;
                 if (down_iq_q8 || down_q4k_q8) {
                     const int m_blks = slots * (ff_dim >> 5);
@@ -14795,10 +15251,10 @@ struct GpuModel::Impl {
                     });
                 }
                 const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
                                         is_iq_dp4a_type(L.down_exps.type);
                 const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
                                          L.down_exps.type == QUANT_Q4_K;
                 if (down_iq_q8 || down_q4k_q8) {
                     const int m_blks = (k_used * M) * (ff_dim >> 5);
@@ -14894,13 +15350,13 @@ struct GpuModel::Impl {
 
         if (use_slab) {
             const int slots = k_used * M;
-            const bool q4k_dp4a_gu = !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+            const bool q4k_dp4a_gu = !batch_decode && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                      (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K;
             const bool down_iq_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                      !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                      allow_moe_q8 && (ff_dim % 256 == 0) &&
                                       is_iq_dp4a_type(L.down_exps.type);
             const bool down_q4k_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                       !env_flag("TINTERO_QWEN4_MOE_FP16") && (ff_dim % 256 == 0) &&
+                                       allow_moe_q8 && (ff_dim % 256 == 0) &&
                                        L.down_exps.type == QUANT_Q4_K;
             if (iq_dp4a_gate_up || q4k_dp4a_gu) ensure_hidden_q8(M);
 
@@ -14988,9 +15444,7 @@ struct GpuModel::Impl {
                 launch_filtered_pass(std::true_type{}, slots, nullptr);
             }
             moe_wait_miss_doorbell_kernel<<<1, 32, 0, stream>>>(
-                d_exp_ids.as<int>(), d_hit_rows.as<int>(), d_row_of.as<int>(), L.slot_of(),
-                d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id],
-                d_round_seq.as<uint32_t>(), static_cast<int>(count));
+                d_row_of.as<int>(), d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id], d_round_seq.as<uint32_t>());
             launch_grouped_miss();
             moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                 d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
@@ -15095,7 +15549,7 @@ struct GpuModel::Impl {
             if (!graph_mode) slot_buf.alloc(pairs * width * sizeof(float));
 
             const int max_active = std::min(n_experts, M * k_used);
-            const bool use_q4k_dp4a = !batch_decode && !batch_verify && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+            const bool use_q4k_dp4a = !batch_decode && !batch_verify && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                       L.down_exps.type == QUANT_Q4_K &&
                                       (width % 256 == 0) && (ff_dim % 256 == 0);
@@ -15265,6 +15719,7 @@ struct GpuModel::Impl {
         size_t max_row_bytes = 0;
         long hits = 0, misses = 0, decode_hits = 0, decode_misses = 0, decode_bypasses = 0;
         long decode_calls = 0;
+        int decay_interval = env_flag("TINTERO_QWEN4_FAST_CACHE_DECAY") ? 8 : 64;
         // Expert traffic per phase ([0] prefill, [1] decode): layer-0 tokens, bytes uploaded to VRAM,
         // and bytes and experts read from disk by the host store. Reported by TINTERO_QWEN4_PROFILE.
         long tokens[2] = {};
@@ -16699,6 +17154,33 @@ struct GpuModel::Impl {
             }
             if (best >= 0) return best;
         } else {
+            // Only a full pool has an owner for every resident row.
+            static const bool sample = env_flag("TINTERO_QWEN4_SAMPLE_VICTIMS");
+            if (sample && host_store.all_in_ram && P.free_rows == 0) {
+                static const bool adapt = env_flag("TINTERO_QWEN4_RECENT_VICTIMS");
+                // As KV grows, old hits can protect stale rows for many rounds.
+                // Recheck capacity after each resize without resetting the history.
+                const bool small = 10 * size_t(cache.total_rows) < 3 * size_t(n_experts) * cache.offload_to_layer.size();
+                const int credit = adapt && small ? 32 : 256;
+                int best = -1;
+                int64_t best_rank = 0;
+                for (int step = 0; step < std::min(nrows, 16); ++step) {
+                    const int r = P.hand;
+                    if (++P.hand == P.rows) P.hand = base;
+                    if (P.stamp[r] == cur_call) continue;
+                    const uint32_t age = cur_call - P.stamp[r];
+                    const int freq = std::min<int>(64, cache.seen_freq[P.owner[r]]);
+                    // Compare unsigned ages so a wrap in cache.call preserves request order.
+                    const bool current = favor_request && age < uint32_t(cur_call - request_start);
+                    const int64_t rank = int64_t(age) - credit * freq - (current ? 8192 : 0);
+                    if (best < 0 || rank > best_rank) {
+                        best = r;
+                        best_rank = rank;
+                    }
+                }
+                // Fall through to the full clock if this call protects the entire sample.
+                if (best >= 0) return best;
+            }
             if (cache.prefill_lfu && P.free_rows == 0 && P.score_buckets[0] > 0) {
                 int best = -1;
                 uint32_t best_freq = std::numeric_limits<uint32_t>::max();
@@ -16770,7 +17252,7 @@ struct GpuModel::Impl {
         }
         if (is_decode && L.id == cache.first_offloaded) {
             ++cache.decode_calls;
-            if ((cache.decode_calls & 63) == 0) {
+            if ((cache.decode_calls % cache.decay_interval) == 0) {
                 for (auto& pool : cache.pools) {
                     for (uint16_t& s : pool.score) s >>= 1;
                     rebuild_score_buckets(pool);
@@ -17506,7 +17988,12 @@ struct GpuModel::Impl {
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
-        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        // On short IQ3_XXS chunks, rounding post-SwiGLU outliers to Q8 can
+        // change routing in later layers. Keep tensor cores but use FP16 for down.
+        const bool short_iq3 = M < 32 && down.type == QUANT_IQ3_XXS;
+        const bool down_i8 = allow_i8 && !short_iq3 &&
+                             (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) &&
+                                              (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
         const bool grouped_gate_i8 = gate_i8 && (M < moe_mma_gate_min_m(gate.type));
         if (!grouped_gate_i8 || !down_i8) {
             d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
@@ -17553,7 +18040,7 @@ struct GpuModel::Impl {
                 dispatch_quant(gate.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, grid_y), q8_block, 0, stream>>>(
+                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, 1, grid_y), q8_block, 0, stream>>>(
                             gate.data, up_data, gate.row_bytes, gate.expert_bytes,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
@@ -17605,7 +18092,7 @@ struct GpuModel::Impl {
                 dispatch_quant(down.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, grid_y), q8_block, 0, stream>>>(
+                        moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, 1, grid_y), q8_block, 0, stream>>>(
                             down.data, down.row_bytes, down.expert_bytes,
                             d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
@@ -17958,11 +18445,41 @@ struct GpuModel::Impl {
         return pf.all_resident;
     }
 
+    // A window changes layers before returning to the same token slice. Keep each slice's
+    // pending scatter and block output together so the next mixer can consume them in RMSNorm.
+    struct WindowSlice {
+        Impl& model;
+        void* residual;
+        void* block;
+        void* scatter;
+        size_t residual_bytes;
+
+        WindowSlice(Impl& m, int offset, int count, bool fused, bool pending)
+            : model(m), residual(m.d_residual.ptr), block(m.d_block_out.ptr),
+              scatter(m.d_scatter.ptr), residual_bytes(m.d_residual.bytes) {
+            const size_t ch = size_t(m.width) * m.streams;
+            m.d_residual.ptr = m.d_win_res.as<float>() + offset * ch;
+            m.d_residual.bytes = count * ch * sizeof(float);
+            if (fused) {
+                m.d_block_out.ptr = m.d_win_block_out.as<float>() + size_t(offset) * m.width;
+                m.d_scatter.ptr = m.d_win_scatter.as<float>() + size_t(offset) * m.streams;
+                m.combine_pending = pending;
+            }
+        }
+        ~WindowSlice() {
+            model.d_residual.ptr = residual;
+            model.d_residual.bytes = residual_bytes;
+            model.d_block_out.ptr = block;
+            model.d_scatter.ptr = scatter;
+            model.combine_pending = false;
+        }
+    };
+
     // Window-wide batched Phase 2 MoE: runs mixer + router + shared expert in subchunks into
     // compact window buffers, then buckets all BM tokens (up to 4096 -> ~128 tok/expert) so all
     // Tensor Core warps saturate with 4x fewer VRAM expert weight reads, slicing experts in groups
     // of 64 to keep scratch VRAM bounded.
-    bool run_moe_window_batched(GpuLayer& L, float* win_res_base, int bm_off, int BM, int sub_chunk) {
+    bool run_moe_window_batched(GpuLayer& L, int bm_off, int BM, int sub_chunk, bool fused, bool defer) {
         if (env_flag("TINTERO_QWEN4_NO_WIN_MOE")) return false;
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
@@ -17985,7 +18502,6 @@ struct GpuModel::Impl {
         const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
 
         const int ch = streams * width;
-        const size_t row_bytes_f = size_t(ch) * sizeof(float);
         const size_t bm_pairs = size_t(BM) * k_used;
         if (gate_i8) {
             d_win_hidden_q8.alloc(size_t(BM) * width * sizeof(int8_t));
@@ -18003,20 +18519,13 @@ struct GpuModel::Impl {
         d_win_bucket_w.alloc(bm_pairs * sizeof(float));
         d_win_bucket_pos.alloc(bm_pairs * sizeof(int));
 
-        struct ScopedBufAlias {
-            GpuBuf& buf;
-            void* orig_ptr;
-            size_t orig_bytes;
-            explicit ScopedBufAlias(GpuBuf& b) : buf(b), orig_ptr(b.ptr), orig_bytes(b.bytes) {}
-            void set(void* p, size_t n) { buf.ptr = p; buf.bytes = n; }
-            ~ScopedBufAlias() { buf.ptr = orig_ptr; buf.bytes = orig_bytes; }
-        };
-
+        const size_t offset = fused ? bm_off : 0;
+        float* block_out = d_win_block_out.as<float>() + offset * width;
+        float* scatter = d_win_scatter.as<float>() + offset * streams;
         {
-            ScopedBufAlias res_alias(d_residual);
             for (int sub = 0; sub < BM; sub += sub_chunk) {
                 const int cnt = std::min(sub_chunk, BM - sub);
-                res_alias.set(win_res_base + size_t(bm_off + sub) * ch, size_t(cnt) * row_bytes_f);
+                WindowSlice slice(*this, bm_off + sub, cnt, fused, true);
                 run_mixer_read(L.ffn_mixer, cnt);
                 tick(kMixer, BM);
 
@@ -18032,9 +18541,11 @@ struct GpuModel::Impl {
                                          d_win_hidden_half.as<__half>() + size_t(sub) * width,
                                          size_t(cnt) * width, stream);
                 }
-                check_cuda(cudaMemcpyAsync(d_win_scatter.as<float>() + size_t(sub) * streams,
-                                           d_scatter.ptr, size_t(cnt) * streams * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream), "save win scatter");
+                if (!fused) {
+                    check_cuda(cudaMemcpyAsync(scatter + size_t(sub) * streams, d_scatter.ptr,
+                                               size_t(cnt) * streams * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream), "save win scatter");
+                }
 
                 dense_linear(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>(), cnt);
                 moe_route_topk_batch_kernel<<<cnt, 256, 0, stream>>>(
@@ -18083,6 +18594,12 @@ struct GpuModel::Impl {
         const uint8_t* up_data = L.moe_fused ? (up.data + size_t(ff_dim) * up.row_bytes) : up.data;
         const dim3 q8_block(256);
         const dim3 f16_block(kTileRows * 2);
+        // A popular expert can receive several times the mean number of tokens. Distribute
+        // its independent token tiles across CTAs, keeping the grid bounded for sparse layers.
+        const auto tile_splits = [&](int tile) {
+            const int mean_tiles = (BM * k_used + n_experts * tile - 1) / (n_experts * tile);
+            return std::min(16, 4 * mean_tiles);
+        };
         const int acc_total = ((width & 3) == 0) ? (BM * (width >> 2)) : (BM * width);
 
         for (int e0 = 0; e0 < n_experts; e0 += slice_step) {
@@ -18104,11 +18621,19 @@ struct GpuModel::Impl {
                         dispatch_quant(gate.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, ne), q8_block, 0, stream>>>(
-                                    gate.data, up_data, gate.row_bytes, gate.expert_bytes,
-                                    d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
-                                    d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
-                                    width, ff_dim, slots_of, e0, slot_base);
+                                if (is_sm89()) {
+                                    moe_tile_register_kernel<Q::value, true><<<dim3(ff_dim / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
+                                        gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                                        d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                                        width, ff_dim, slots_of, e0, slot_base);
+                                } else {
+                                    moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, tile_splits(kQ8TileTokens), ne), q8_block, 0, stream>>>(
+                                        gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                                        d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                                        width, ff_dim, slots_of, e0, slot_base);
+                                }
                             }
                         });
                     }
@@ -18139,10 +18664,17 @@ struct GpuModel::Impl {
                         dispatch_quant(down.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, ne), q8_block, 0, stream>>>(
-                                    down.data, down.row_bytes, down.expert_bytes,
-                                    d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                                    d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                                if (is_sm89()) {
+                                    moe_tile_register_kernel<Q::value, false><<<dim3(width / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
+                                        down.data, nullptr, down.row_bytes, down.expert_bytes,
+                                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), nullptr, d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                                } else {
+                                    moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, tile_splits(kQ8DownTokens), ne), q8_block, 0, stream>>>(
+                                        down.data, down.row_bytes, down.expert_bytes,
+                                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                                }
                             }
                         });
                     }
@@ -18161,12 +18693,12 @@ struct GpuModel::Impl {
                 moe_sum_slots_kernel<<<(acc_total + 255) / 256, 256, 0, stream>>>(
                     d_moe_slot_out.as<float>(), d_win_bucket_pos.as<int>(),
                     d_win_exp_w.as<float>(), d_win_shexp_out.as<float>(), d_win_shexp_logit.as<float>(),
-                    d_win_block_out.as<float>(), width, k_used, BM);
+                    block_out, width, k_used, BM);
             } else {
                 moe_accum_slice_kernel<<<(acc_total + 255) / 256, 256, 0, stream>>>(
                     d_moe_slot_out.as<float>(), d_win_exp_ids.as<int>(), d_win_bucket_pos.as<int>(),
                     d_win_exp_w.as<float>(), d_win_shexp_out.as<float>(), d_win_shexp_logit.as<float>(),
-                    d_win_block_out.as<float>(), width, k_used, BM, e0, e1, slot_base,
+                    block_out, width, k_used, BM, e0, e1, slot_base,
                     e0 == 0, e1 == n_experts);
             }
         }
@@ -18197,11 +18729,13 @@ struct GpuModel::Impl {
         if (ablate && L.id >= ablate_begin && L.id < ablate_end) {
             const float* directions = d_ablate_directions.as<float>() +
                                       size_t(L.id) * BlockProjection::rank * BlockProjection::width;
-            project_block_kernel<<<BM, 256, 0, stream>>>(d_win_block_out.as<float>(), directions, ablate_scale);
+            project_block_kernel<<<BM, 256, 0, stream>>>(block_out, directions, ablate_scale);
         }
-        const int tot = BM * ch;
-        hc_combine_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
-            win_res_base + size_t(bm_off) * ch, d_win_block_out.as<float>(), d_win_scatter.as<float>(), width, streams, BM);
+        if (!defer) {
+            const int tot = BM * ch;
+            hc_combine_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
+                d_win_res.as<float>() + size_t(bm_off) * ch, block_out, scatter, width, streams, BM);
+        }
         tick(kCombine, BM);
         return true;
     }
@@ -18300,6 +18834,9 @@ struct GpuModel::Impl {
         if (tv.on_gpu || M <= 0) return;
         const int want_cap = std::max(M, kMaxVerifyTokens);
         const size_t want_bytes = size_t(want_cap) * tv.row_bytes;
+        // Windowed MTP can enqueue several chunks without a host sync. The pinned
+        // source must stay intact until the previous H2D copy has consumed it.
+        check_cuda(cudaEventSynchronize(emb_stage_done), "wait for embedding staging buffer");
         if (want_bytes > h_emb_stage_bytes) {
             if (h_emb_stage) cudaFreeHost(h_emb_stage);
             check_cuda(cudaMallocHost(&h_emb_stage, want_bytes), "alloc h_emb_stage");
@@ -18320,6 +18857,7 @@ struct GpuModel::Impl {
         }
         check_cuda(cudaMemcpyAsync(d_emb_stage.ptr, h_emb_stage, size_t(M) * tv.row_bytes,
                                    cudaMemcpyHostToDevice, stream), "upload host token_embd rows");
+        check_cuda(cudaEventRecord(emb_stage_done, stream), "record embedding upload");
     }
 
     void launch_embed_broadcast(const TensorView& tv, const int* d_tok_ptr, float* d_out, int M) {
@@ -18487,8 +19025,8 @@ struct GpuModel::Impl {
     }
 
     // 1-bit/2-bit shortlist + exact rescore argmax (and optional top-1 softmax prob) for MTP speculative draft head.
-    DraftPick run_head_proxy_pick(const HeadProxy& proxy, const TensorView& tv, const float* d_x) {
-        proxy.shortlist_candidates(d_x, stream);
+    DraftPick run_head_proxy_pick(const HeadProxy& proxy, const TensorView& tv, const float* d_x, int limit) {
+        proxy.shortlist_candidates(d_x, stream, limit);
         dispatch_quant(tv.type, [&](auto tag) {
             head_exact_candidates_kernel<decltype(tag)::value><<<(proxy.k_cand + 3) / 4, dim3(32, 4), 0, stream>>>(
                 tv.data, tv.row_bytes, d_x, proxy.d_cand_ids, proxy.d_aux, proxy.k_cand, tv.width, proxy.d_cand_scores);
@@ -18806,8 +19344,23 @@ struct GpuModel::Impl {
     }
 
     void verify_batch(const std::vector<GpuModel::VerifyRow>& rows) {
+        // A final token without a draft uses the single-row MoE arithmetic.
+        // Keep it out of the quantized multi-token group.
+        if (rows.size() > 1 && std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.count == 1; })) {
+            std::vector<GpuModel::VerifyRow> multi;
+            multi.reserve(rows.size());
+            for (const auto& row : rows) {
+                if (row.count == 1) verify_group({row});
+                else multi.push_back(row);
+            }
+            if (!multi.empty()) verify_group(multi);
+            return;
+        }
+        if (!rows.empty()) verify_group(rows);
+    }
+
+    void verify_group(const std::vector<GpuModel::VerifyRow>& rows) {
         const int S = static_cast<int>(rows.size());
-        if (S == 0) return;
         const bool any_live_lora = !live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed;
         if (S == 1) {
             const auto& row = rows.front();
@@ -19180,7 +19733,7 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_mtp_h.as<float>() + ch, d_last_residual.ptr, size_t(M - 1) * ch * sizeof(float),
                                            cudaMemcpyDeviceToDevice, stream), "shift residual rows");
             }
-            run_mtp(tokens, M, start_pos, false);
+            run_mtp_pick(tokens, M, start_pos, MtpPass::Prompt);
             check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_last_residual.as<float>() + size_t(M - 1) * ch,
                                        size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "keep last residual");
             tick(kDraft, M);
@@ -19372,10 +19925,13 @@ struct GpuModel::Impl {
         return out;
     }
 
-    // One pass of the MTP block over M tokens at positions start_pos.., reading d_mtp_h.
-    // Returns {id, prob} for the token it predicts after the last one, or {-1, 0} when want_draft is false.
-    // When save_chain_h is true, saves the last token's MTP residual into d_mtp_chain_h for chained drafting.
-    DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false) {
+    enum class MtpPass { Prompt, DirectSuffix, Draft };
+
+    // Only Draft needs a prediction. Chained drafts also retain the final residual.
+    DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, MtpPass pass,
+                           bool save_chain_h = false, int limit = 0) {
+        const bool want_draft = pass == MtpPass::Draft;
+        const bool advance = pass == MtpPass::DirectSuffix;
         const int ch = streams * width;
         const bool mtp_is_resident = (layers[n_layers].slot_of() == nullptr);
         const bool can_mtp_graph = want_draft && (M >= 1 && M <= kGemvMaxTokens) &&
@@ -19399,7 +19955,7 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload MTP round_seq");
             }
             d_pos_dirty = true;
-            launch_graph(mtp_graph_exec[M], [&] {
+            launch_graph(mtp_graph_exec[limit > 0][M], [&] {
                 launch_embed_broadcast(mtp_token_embd, d_tokens.as<int>(), d_residual.as<float>(), M);
                 mtp_input_kernel<<<dim3(streams, M), 256, 0, stream>>>(
                     d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
@@ -19434,7 +19990,7 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_mtp_chain_h.ptr, d_residual.ptr,
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "save MTP graph chain residual");
                 run_mixer_read(mtp_head, 1);
-                active_draft_proxy->shortlist_candidates(d_hidden.as<float>(), stream);
+                active_draft_proxy->shortlist_candidates(d_hidden.as<float>(), stream, limit);
                 dispatch_quant(mtp_output.type, [&](auto tag) {
                     head_exact_candidates_kernel<decltype(tag)::value><<<(active_draft_proxy->k_cand + 3) / 4, dim3(32, 4), 0, stream>>>(
                         mtp_output.data, mtp_output.row_bytes, d_hidden.as<float>(), active_draft_proxy->d_cand_ids,
@@ -19492,6 +20048,20 @@ struct GpuModel::Impl {
         const bool was_verifying = verifying;
         verifying = false;   // Nothing the MTP block reads is ever undone by main-model verify.
         run_mixer_read(L.attn_mixer, M);
+        // Prompt rows and direct suffix drafts get their next residual from the
+        // target. Only KV and the pooled index survive this single MTP block.
+        if (!want_draft && (M > kMaxVerifyTokens || advance) && mtp_is_resident && (!L.pool_size || attention_mma_fits(L))) {
+            dense_linear(L.attn_k, d_hidden.as<float>(), d_k.as<float>(), M);
+            dense_linear(L.attn_v, d_hidden.as<float>(), d_v.as<float>(), M);
+            store_kv(L, M, d_k.as<float>(), d_v.as<float>());
+            if (L.pool_size > 0) {
+                dense_linear(L.idx_k_proj, d_hidden.as<float>(), d_idx_k.as<float>(), M);
+                // Match the small-batch pool update used by the normal draft graph.
+                update_prefill_pools(L, M, start_pos, advance);
+            }
+            verifying = was_verifying;
+            return {-1, 0.0f};
+        }
         run_attention(L, M, start_pos, false);
         run_combine(L.id, M);
         run_mixer_read(L.ffn_mixer, M);
@@ -19512,7 +20082,7 @@ struct GpuModel::Impl {
         run_mixer_read(mtp_head, 1);
         DraftPick pick{-1, 1.0f};
         if (active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu) {
-            pick = run_head_proxy_pick(*active_draft_proxy, mtp_output, d_hidden.as<float>());
+            pick = run_head_proxy_pick(*active_draft_proxy, mtp_output, d_hidden.as<float>(), limit);
         } else {
             launch_linear(cublas, mtp_output, d_hidden.as<float>(), d_logits.as<float>(), 1, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
             argmax_kernel<<<1, 1024, 0, stream>>>(d_logits.as<float>(), vocab, d_draft_id.as<int>());
@@ -19523,14 +20093,10 @@ struct GpuModel::Impl {
         return pick;
     }
 
-    int run_mtp(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false) {
-        return run_mtp_pick(tokens, M, start_pos, want_draft, save_chain_h).id;
-    }
-
     // Propose up to `count` (1..kMaxMtpSteps) speculative tokens after `token`, chaining the
     // MTP block's own residual for steps j >= 1 (gated by mtp_min_p) and restoring its pool_sum
     // afterwards so the next real backlog pass overwrites speculative positions cleanly.
-    std::vector<int> draft_multi(int token, int count) {
+    std::vector<int> draft_multi(int token, int count, int limit = 0, bool state_only = false) {
         count = std::clamp(count, 1, kMaxMtpSteps);
         enter_decode_mode();
         ensure_kv_capacity(std::min(max_ctx, pos + count + 1));
@@ -19547,7 +20113,15 @@ struct GpuModel::Impl {
         const bool will_chain = (count > 1 && pos + 1 < max_ctx);
         std::vector<int> drafts;
         drafts.reserve(count);
-        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), true, will_chain);
+        if (state_only && suffix_state_only && count == 1 && !verify_decode_math && !exact_rows &&
+            is_sm89() && width == 2048 && image_prompt.images.empty() && !ablate &&
+            !active_lora_generation && sequences.size() <= 1 && expert_lora_rank == 0 &&
+            layers[n_layers].slot_of() == nullptr) {
+            run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::DirectSuffix);
+            tick(kDraft, 1);
+            return drafts;
+        }
+        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::Draft, will_chain, limit);
         drafts.push_back(first.id);
 
         if (will_chain && first.id >= 0 && first.id < vocab && (mtp_min_p <= 0.0f || first.prob >= mtp_min_p)) {
@@ -19564,7 +20138,7 @@ struct GpuModel::Impl {
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
                            "load MTP chain residual");
                 const bool more = (j + 1 < count && pos + j + 1 < max_ctx);
-                const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, true, more);
+                const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, MtpPass::Draft, more, limit);
                 if (nxt.id < 0 || nxt.id >= vocab) break;
                 if (mtp_min_p > 0.0f && nxt.prob < mtp_min_p) break;
                 drafts.push_back(nxt.id);
@@ -19595,6 +20169,14 @@ struct GpuModel::Impl {
         }
         enter_decode_mode();
         ensure_kv_capacity(pos + count);
+        // Match single-token projections and attention reductions across graph and eager verification.
+        // Drafting and prompt processing keep their normal arithmetic.
+        struct RestoreRows {
+            bool& flag;
+            bool previous;
+            ~RestoreRows() { flag = previous; }
+        } restore_rows{exact_rows, exact_rows};
+        exact_rows = verify_decode_math && (has_mtp || has_dflash) && count <= kGemvMaxTokens;
         verifying = true;
         verify_from_batch = false;
         verify_start = pos;
@@ -19811,7 +20393,7 @@ struct GpuModel::Impl {
     }
 
     int effective_prefill_window() const {
-        if (cache.total_rows > 0 && !has_dflash && prefill_window > prefill_chunk) {
+        if (cache.total_rows > 0 && window_supported() && prefill_window > prefill_chunk) {
             int w = prefill_window;
             if (elastic_enabled && w > kDefaultPrefillWindow) {
                 size_t free_b = 0, total_b = 0;
@@ -19819,12 +20401,12 @@ struct GpuModel::Impl {
                     const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
                     const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
                     const size_t need_act = (alloc_scratch_M < prefill_chunk)
-                        ? size_t(prefill_chunk) * (size_t(380) << 10) : 0;
+                        ? size_t(prefill_chunk) * ((size_t(380) << 10) + (has_mtp && compact_mtp ? 3 * row_bytes_f : 0)) : 0;
                     const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)
                         + (size_t(256) << 20) + min_free;
                     const size_t budget = free_b + d_win_res.bytes + shrinkable_pool_bytes();
                     while (w > kDefaultPrefillWindow) {
-                        const size_t need_win = size_t(w) * row_bytes_f;
+                        const size_t need_win = size_t(w) * row_bytes_f + draft_window_bytes(w);
                         const size_t need_kv = kv_short_bytes(std::min(max_ctx, pos + w));
                         if (budget >= need_other + need_win + need_kv) break;
                         w = std::max(kDefaultPrefillWindow, w - prefill_chunk * 4);
@@ -19841,20 +20423,28 @@ struct GpuModel::Impl {
     // instead of once per `prefill_chunk` tokens, while keeping scratch memory and arithmetic
     // shapes identical to `run_chunk`. The MTP block reads the window last, in the same subchunks.
     Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1,
-                   CandidateRows* compact = nullptr, int system_at = -1) {
+                   CandidateRows* compact = nullptr, int system_at = -1, int following = 0) {
         PleReadAhead ahead;
         PleReadAhead* reader = nullptr;
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
             ahead.end = W;
             ahead.chunk = prefill_chunk;
+            if (following > 0 && env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW"))
+                ahead.following = std::min(W, following);
             ahead.read = [this, tokens](int begin, int end) {
-                const auto ids = ple_prefetch.rows(tokens, begin, end);
-                read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
+                while (begin < end) {
+                    const int next = begin + std::min(prefill_chunk, end - begin);
+                    const auto ids = ple_prefetch.rows(tokens, begin, next);
+                    read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
+                    begin = next;
+                }
             };
             ahead.start_next();
             reader = &ahead;
         }
-        if (W <= prefill_chunk || cache.total_rows == 0 || has_dflash || verifying || prefill_window <= prefill_chunk) {
+        // An intermediate checkpoint also needs the draft KV ring at that boundary.
+        if (W <= prefill_chunk || cache.total_rows == 0 || !window_supported() || verifying ||
+            prefill_window <= prefill_chunk || (has_dflash && checkpoint_at > 0)) {
             Vec out;
             for (int off = 0; off < W; off += prefill_chunk) {
                 if (checkpoint_at > 0 && off == checkpoint_at) save_prefix(PrefixPoint::ChunkBoundary);
@@ -19943,14 +20533,14 @@ struct GpuModel::Impl {
             profiled_tokens[1] += W;
         }
 
-        struct ScopedResAlias {
-            GpuBuf& buf;
-            void* orig_ptr;
-            size_t orig_bytes;
-            explicit ScopedResAlias(GpuBuf& b) : buf(b), orig_ptr(b.ptr), orig_bytes(b.bytes) {}
-            void set(void* p, size_t n) { buf.ptr = p; buf.bytes = n; }
-            ~ScopedResAlias() { buf.ptr = orig_ptr; buf.bytes = orig_bytes; }
-        };
+        const int draft_start = first_draft_chunk(W);
+        const size_t tap_stride = size_t(df_n_taps) * width;
+        if (has_dflash) d_win_df_taps.alloc(draft_window_bytes(W));
+        const bool fused = fuse_window_residual(W);
+        if (fused) {
+            d_win_block_out.alloc(size_t(W) * width * sizeof(float));
+            d_win_scatter.alloc(size_t(W) * streams * sizeof(float));
+        }
         struct ScopedPrefetchFlag {
             bool& flag;
             explicit ScopedPrefetchFlag(bool& f) : flag(f) {}
@@ -19974,19 +20564,18 @@ struct GpuModel::Impl {
 
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
+            // PLE and the final head read the residual directly.
+            const bool defer = fused && i + 1 < n_layers && !layers[i + 1].has_ple;
             WindowLayerPrefetch pf = begin_prefetch_layer_experts_for_window(L, W);
             ScopedPrefetchRollback pf_rollback{this, pf};
             // Phase 1: PLE + Attention/Recurrent in causal subchunk order across the window.
             // Operates directly in-place on d_win_res (zero D2D copies), overlapped with layer i expert DMA.
             win_f16_cache.clear_keys();
             {
-                ScopedResAlias res_alias(d_residual);
                 for (int sub = 0; sub < W; sub += M) {
                     const int cnt = std::min(M, W - sub);
                     const int sub_pos = win_start + sub;
-                    const size_t sub_bytes = size_t(cnt) * row_bytes_f;
-                    float* win_slice = d_win_res.as<float>() + size_t(sub) * ch;
-                    res_alias.set(win_slice, sub_bytes);
+                    WindowSlice slice(*this, sub, cnt, fused, i > 0 && !L.has_ple);
                     check_cuda(cudaMemcpyAsync(d_pos.ptr, &sub_pos, sizeof(int),
                                                cudaMemcpyHostToDevice, stream), "upload sub_pos");
                     if (L.has_ple) {
@@ -19997,10 +20586,15 @@ struct GpuModel::Impl {
                     }
                     run_mixer_read(L.attn_mixer, cnt);
                     tick(kMixer, W);
+                    if (sub >= draft_start && L.dflash_tap_idx >= 0) {
+                        float* taps = d_win_df_taps.as<float>() + size_t(sub - draft_start) * tap_stride;
+                        dflash2_k::capture_tap_kernel<<<dim3((width + 255) / 256, cnt), 256, 0, stream>>>(
+                            d_hidden.as<float>(), taps, cnt, width, df_n_taps, L.dflash_tap_idx);
+                    }
                     if (L.is_recurrent) { run_recurrent(L, cnt, sub_pos); tick(kRecurrent, W); }
                     else { run_attention(L, cnt, sub_pos, false); tick(kAttention, W); }
                     run_combine(L.id, cnt);
-                    flush_combine(cnt);
+                    if (!fused) flush_combine(cnt);
                     tick(kCombine, W);
                     capture(sub + cnt, [&](PrefixState* ckpt) {
                         if (L.has_ple && d_ple_prev.bytes) {
@@ -20034,7 +20628,7 @@ struct GpuModel::Impl {
             if ((layer_prefetched || !L.slot_of()) && M >= 32 && w_full >= 2 * M && bm_step >= 2 * M) {
                 for (int bm_off = 0; bm_off < w_full; bm_off += bm_step) {
                     const int bm = std::min(bm_step, w_full - bm_off);
-                    if (!run_moe_window_batched(L, d_win_res.as<float>(), bm_off, bm, M)) {
+                    if (!run_moe_window_batched(L, bm_off, bm, M, fused, defer)) {
                         sub_rem = bm_off;
                         break;
                     }
@@ -20042,17 +20636,15 @@ struct GpuModel::Impl {
                 }
             }
             if (sub_rem < W) {
-                ScopedResAlias res_alias(d_residual);
                 for (int sub = sub_rem; sub < W; sub += M) {
                     const int cnt = std::min(M, W - sub);
-                    const size_t sub_bytes = size_t(cnt) * row_bytes_f;
-                    res_alias.set(d_win_res.as<float>() + size_t(sub) * ch, sub_bytes);
+                    WindowSlice slice(*this, sub, cnt, fused, true);
                     run_mixer_read(L.ffn_mixer, cnt);
                     tick(kMixer, W);
                     run_moe(L, cnt);
                     tick(kMoe, W);
                     run_combine(L.id, cnt);
-                    flush_combine(cnt);
+                    if (!defer) flush_combine(cnt);
                     tick(kCombine, W);
                 }
             }
@@ -20078,6 +20670,11 @@ struct GpuModel::Impl {
             tick(kHead, W);
         }
 
+        for (int sub = draft_start; sub < W; sub += M) {
+            const float* taps = d_win_df_taps.as<float>() + size_t(sub - draft_start) * tap_stride;
+            dflash_inject(win_start + sub, std::min(M, W - sub), taps);
+            tick(kDraft, W);
+        }
         if (has_mtp) {
             // The MTP block reads each token with the last-layer residual of the token before it.
             // Row 0 of d_mtp_h holds the one the previous pass ended on.
@@ -20089,7 +20686,7 @@ struct GpuModel::Impl {
                     check_cuda(cudaMemcpyAsync(d_mtp_h.as<float>() + ch, rows, size_t(cnt - 1) * row_bytes_f,
                                                cudaMemcpyDeviceToDevice, stream), "shift window residual rows");
                 }
-                run_mtp(tokens + sub, cnt, win_start + sub, false);
+                run_mtp_pick(tokens + sub, cnt, win_start + sub, MtpPass::Prompt);
                 check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, rows + size_t(cnt - 1) * ch, row_bytes_f,
                                            cudaMemcpyDeviceToDevice, stream), "keep window last residual");
                 capture(sub + cnt, [&](PrefixState* ckpt) {
@@ -20120,7 +20717,8 @@ struct GpuModel::Impl {
         for (int off = 0; off < total; off += step_w) {
             const int w = std::min(step_w, total - off);
             const bool is_last = (off + w == total);
-            out = run_window(tokens.data() + off, w, need_logits && is_last);
+            out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr, -1,
+                             std::min(step_w, total - off - w));
         }
         return out;
     }
@@ -20135,6 +20733,7 @@ void GpuModel::verify_batch(const std::vector<VerifyRow>& rows) { impl_->verify_
 size_t GpuModel::parked_prefix_bytes() const { return impl_->parked_prefix_bytes(); }
 std::vector<uint8_t> GpuModel::park_prefix() { return impl_->park_prefix(); }
 void GpuModel::unpark_prefix(const std::vector<uint8_t>& data) { impl_->unpark_prefix(data); }
+void GpuModel::replace_prefix(int prompt_tokens) { impl_->replace_prefix(prompt_tokens); }
 void GpuModel::forget_prefix() { impl_->forget_prefix(); }
 GpuModel::~GpuModel() = default;
 void GpuModel::reset() { impl_->reset(); }
@@ -20142,6 +20741,10 @@ bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr !
 void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
+std::vector<uint8_t> GpuModel::save_window_state(int position) { return impl_->save_window_state(position); }
+int GpuModel::restore_window_state(int position, const std::vector<uint8_t>& data) {
+    return impl_->restore_window_state(position, data);
+}
 size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(boundary); }
 size_t GpuModel::checkpoint_bytes(int position) { return impl_->checkpoint_bytes(position); }
 GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
@@ -20187,15 +20790,19 @@ Vec GpuModel::step(int token, bool logits, CandidateRows* compact) {
     return impl_->run_chunk(&token, 1, logits, compact);
 }
 Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at,
-                            CandidateRows* compact, int system_at) {
+                            CandidateRows* compact, int system_at, int following) {
     if (count <= 0) return {};
     if (count == 1 && logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
         return impl_->step_decode(tokens[0], compact);
     }
     const int step_w = impl_->effective_prefill_window();
     Vec out;
-    for (int off = 0; off < count; off += step_w) {
-        const int w = std::min(step_w, count - off);
+    for (int off = 0; off < count;) {
+        int w = std::min(step_w, count - off);
+        // Finish the draft KV ring before saving an intermediate prefix.
+        if (impl_->has_dflash && step_w > impl_->prefill_chunk && checkpoint_at > off &&
+            checkpoint_at < off + w && checkpoint_at % impl_->prefill_chunk == 0)
+            w = checkpoint_at - off;
         const bool is_last = (off + w == count);
         auto local_point = [&](int at, PrefixPoint point) {
             if (at == off && off > 0) impl_->save_prefix(point);
@@ -20203,7 +20810,9 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
         };
         const int boundary = local_point(checkpoint_at, PrefixPoint::ChunkBoundary);
         const int system = local_point(system_at, PrefixPoint::PromptEnd);
-        out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system);
+        out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system,
+                                 is_last ? following : std::min(step_w, count - off - w));
+        off += w;
     }
     return out;
 }
@@ -20213,11 +20822,15 @@ bool GpuModel::has_dflash() const { return impl_->has_dflash; }
 int GpuModel::draft_max_tokens() const {
     return impl_->has_dflash ? impl_->df_max_n : (impl_->has_mtp ? impl_->mtp_steps : 0);
 }
+int GpuModel::suffix_limit() const { return std::max(kMaxMtpSteps, impl_->verify_snap_slots); }
 int GpuModel::draft_steps() const { return impl_->has_mtp ? impl_->mtp_steps : 0; }
+int GpuModel::draft(int token) { return impl_->draft(token); }
 const DraftVocab& GpuModel::draft_vocab() const { return impl_->draft_vocab; }
 int GpuModel::sync_draft_fifo(DraftFifo& fifo) { return impl_->sync_draft_fifo(fifo); }
-int GpuModel::draft(int token) { return impl_->draft(token); }
-std::vector<int> GpuModel::draft_multi(int token, int count) { return impl_->draft_multi(token, count); }
+int GpuModel::draft_vocab_limit() const { return impl_->draft_vocab_limit; }
+std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab, bool state_only) {
+    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0, state_only);
+}
 DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {
     return impl_->draft_block(token, max_draft, temperature, uniforms);
 }

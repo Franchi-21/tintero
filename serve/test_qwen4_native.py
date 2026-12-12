@@ -144,6 +144,52 @@ for line in sys.stdin:
             self.assertEqual(launch.call_args.args,
                              ("build/tintero", ["--model", str(model), "--draft", "models/dflash2-Qwen4-35B-A3B-Q8_0.gguf", "--max-context", "8192"]))
 
+    def test_iq3_prefix_trim_preserves_open_completion_budget(self):
+        class EngineLaunched(Exception):
+            pass
+
+        preset = ROOT / "docs/qwen4/native-iq3-xxs.json"
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.gguf"
+            model_header(model)
+            with redirect_stdout(io.StringIO()), patch.object(server, "StrataEngine", side_effect=EngineLaunched) as launch:
+                with self.assertRaises(EngineLaunched):
+                    server.main(["--engine", "tintero", "--config", str(preset), "--model", str(model), "--port", "0"])
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX"], "1")
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX_TRIM"], "1")
+            args = launch.call_args.args[1]
+            context = int(args[args.index("--max-context") + 1])
+            engine = MagicMock(max_context=context, info={"engine_kind": "qwen4"})
+            service = server.Service(engine, *server.gguf_frontend(model))
+            self.assertEqual(service._completion_budget(14, None), 131050)
+            self.assertEqual(service._completion_budget(14, 256), 256)
+
+    def test_iq3_code_preset_keeps_model_and_sampling(self):
+        presets = ROOT / "docs/qwen4"
+        stock = json.loads((presets / "native-iq3-xxs.json").read_text())
+        coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
+        extra = {
+            "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
+            "TINTERO_QWEN4_RECENT_VICTIMS": "1",
+            "TINTERO_QWEN4_COMPACT_MTP": "1",
+            "TINTERO_QWEN4_RETAIN_SHORT": "1",
+            "TINTERO_QWEN4_REQUEST_VICTIMS": "1",
+            "TINTERO_QWEN4_DRAFT_VOCAB_FILE": "data/qwen4-draft/qwen4-code-es-40960.u32",
+            "TINTERO_QWEN4_DRAFT_FIFO": "8192",
+            "TINTERO_QWEN4_SUFFIX_EDIT": "1",
+            "TINTERO_QWEN4_SUFFIX_STATE_ONLY": "1",
+            "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
+            "TINTERO_QWEN4_PREFIX_SPREAD": "1",
+        }
+        env = server.child_env(coding)
+        table = ROOT / env["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]
+        self.assertEqual(table.stat().st_size, 40960 * 4)
+        for key, value in extra.items():
+            self.assertEqual(env[key], value)
+        stock["env"].update(extra)
+        self.assertEqual(coding, stock)
+
     def test_vision_preset_handshake_and_model_override(self):
         class EngineLaunched(Exception):
             pass
