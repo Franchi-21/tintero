@@ -579,7 +579,8 @@ struct Session {
                 for (size_t off = reused; off < total; off += step_w) {
                     if (off && off % chunk_sz == 0 && !windows.count(off)) boundaries.push_back(off);
                 }
-                keep = prefix_window_plan(boundaries, window_limit, env_flag("TINTERO_QWEN4_PREFIX_SPREAD"));
+                keep = prefix_window_plan(boundaries, window_limit,
+                                          env_flag("TINTERO_QWEN4_PREFIX_SPREAD"), boundary);
                 std::erase_if(windows, [&](const auto& entry) {
                     return !std::binary_search(keep.begin(), keep.end(), entry.first);
                 });

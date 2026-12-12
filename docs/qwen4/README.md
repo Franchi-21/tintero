@@ -179,7 +179,7 @@ A separate run used 130,048 input tokens, a 1,024-token generation limit, sample
 
 All 28 speculative responses across both context sizes matched the corresponding serial Q8 tokens and first-token logits. All 36 responses including references returned the expected values. This measures repeated edits to a shared prompt. It does not increase the raw speed of reading a new repository.
 
-For a smaller RAM budget, try `TINTERO_QWEN4_PREFIX_WINDOWS=3` together with `TINTERO_QWEN4_PREFIX_SPREAD=1`. The two most recent boundaries stay available for small changes near the end. Remaining points go as far as possible from the start and the already selected boundaries. This trades some coverage near the end for earlier edits. With one or two points, the policies are identical. Unset `TINTERO_QWEN4_PREFIX_SPREAD` to retain only the latest windows. Neither policy copies states that would be evicted during the same read.
+For a smaller RAM budget, try `TINTERO_QWEN4_PREFIX_WINDOWS=3` together with `TINTERO_QWEN4_PREFIX_SPREAD=1`. The two most recent boundaries stay available for small changes near the end. If the device chunk checkpoint covers the latest window, the engine uses the spare host slot for an earlier window. Remaining points go as far as possible from the start and the already selected boundaries. This trades some coverage near the end for earlier edits. With one or two points, the policies are identical. Unset `TINTERO_QWEN4_PREFIX_SPREAD` to retain only the latest windows. Neither policy copies states that would be evicted during the same read.
 
 A separate L4 test changed the late, middle and late files in sequence over 130,048 input tokens. It used the same Q8 and MTP settings as the previous long run. Each row represents one process. Times include generation and exclude the initial read and exact repeat.
 
@@ -190,6 +190,10 @@ A separate L4 test changed the late, middle and late files in sequence over 130,
 | All fifteen | 962 MiB | 114,688 / 57,344 / 114,688 | 39.84 s |
 
 All 15 speculative responses matched serial Q8 tokens and first-token logits. The equal reuse counts depend on the edit positions. For example, an edit just after token 106,496 can reuse that boundary with the last three checkpoints, while the spread policy falls back to 57,344.
+
+A 123,392-token Rust workspace illustrates when the device checkpoint frees a host slot. Both the latest window and the device checkpoint landed at 122,880. Keeping that state only on the GPU made room for a host checkpoint at 90,112. Changing and reverting a constant after 111,070 shared tokens previously reused 57,344 tokens. Mean time per edit including generation fell from 24.41 to 13.32 seconds on the L4. The first read took 43.10 and 43.03 seconds respectively. Four processes ran in ABBA order with the coding preset and three host slots each. All 16 speculative responses matched serial Q8 tokens and initial logits.
+
+This example deliberately aligns the checkpoints. Other prompt lengths may have no overlap. Resuming at a different window can also change the available checkpoints for a later edit.
 
 ### L4 decode comparison
 
@@ -576,7 +580,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
 | `TINTERO_QWEN4_PREFIX_TRIM=1` | When replacing a cached prompt, reclaim unused elastic KV pages for experts. Single request only, without live LoRA. Enabled by the IQ3_XXS preset, otherwise off. |
-| `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, keep the last two and distribute the rest across the shared prompt. Default off. |
+| `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, cover the last two boundaries and spread the rest. Count the latest boundary only once if the GPU already holds it. Default off. |
 | `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Keep the latest N prefill window states in RAM for edits to a cached text prompt. Single request only, without live LoRA or DFlash2. Range 0–16, default 0. |
 | `TINTERO_QWEN4_PREFIX_FORK=1` | With prefix caching enabled, save the last complete chunk shared by two prompts when their endings differ. Use this for repeated edits or questions about the same document. The first edit may still require a full read. Appending to an edited prompt can replay more of the tail. Default off. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |

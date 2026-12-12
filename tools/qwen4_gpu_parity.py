@@ -1071,11 +1071,11 @@ def test_spread_windows(engine, model, tmp, draft):
     c = 32
     prompt = [(7 * i + 3) % 120 for i in range(15 * c + 3)]
     steps = [("cold", prompt.copy(), 0)]
-    for window, expected in [(14, 14), (7, 7), (12, 7), (5, 0), (14, 14)]:
+    for window, expected in [(15, 15), (14, 14), (7, 7), (12, 11), (5, 0), (14, 14)]:
         prompt[window * c + 1] ^= 1
         steps.append((f"change after window {window}", prompt.copy(), expected * c))
     steps.append(("repeat", prompt.copy(), len(prompt)))
-    steps.append(("truncate at checkpoint", prompt[:14 * c], 7 * c))
+    steps.append(("truncate at checkpoint", prompt[:14 * c], 11 * c))
     steps.append(("extend", prompt, 14 * c))
     steps.append(("shorten from window", prompt[:8 * c], 7 * c))
     steps.append(("unrelated short", [1, 5, 17], 0))
