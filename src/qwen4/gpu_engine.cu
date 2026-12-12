@@ -549,6 +549,13 @@ private:
     bool stop_ = false;
 };
 
+struct GpuAllocationFailure : std::runtime_error {
+    explicit GpuAllocationFailure(size_t n)
+        : std::runtime_error(std::string("Qwen4 GPU: cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation)),
+          requested(n) {}
+    size_t requested;
+};
+
 struct GpuBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
@@ -578,7 +585,9 @@ struct GpuBuf {
         if (n == 0) return;
         if (n <= bytes) return;
         free();
-        check_cuda(cudaMalloc(&ptr, n), "cudaMalloc");
+        const auto status = cudaMalloc(&ptr, n);
+        if (status == cudaErrorMemoryAllocation) throw GpuAllocationFailure(n);
+        check_cuda(status, "cudaMalloc");
         bytes = n;
     }
     void zero(cudaStream_t s = nullptr) {
@@ -12274,11 +12283,53 @@ struct GpuModel::Impl {
             d_slab_updates.alloc(size_t(kMaxSlabUpdates) * sizeof(SlabUpdate));
         }
 
+        verify_snap_slots = has_dflash ? df_max_n : mtp_snap_slots;
+        max_idx_k_cap = max_idx_k;
+        max_idx_q_cap = max_idx_q;
+        try {
+            alloc_startup_scratch(min_pool_size, max_sel_pos);
+        } catch (const GpuAllocationFailure& failure) {
+            // The desktop can consume VRAM while experts are being staged on the host.
+            // Retry once, keeping the buffers that already fit and the per-pool floors.
+            const size_t available = shrinkable_pool_bytes();
+            if (!available) throw;
+            cudaGetLastError();
+            const size_t reclaim = std::min(available, failure.requested + vram_headroom);
+            shrink_vram_pools(reclaim);
+            std::fprintf(stderr, "qwen4: retrying startup scratch after reclaiming %.1f MiB from experts\n",
+                         double(available - shrinkable_pool_bytes()) / (1 << 20));
+            alloc_startup_scratch(min_pool_size, max_sel_pos);
+        }
+
+        if (elastic_enabled || kv_mode != KvMode::F16) {
+            size_t kv_b = 0;
+            for (const GpuLayer& L : layers) {
+                if (!L.is_recurrent) {
+                    kv_b += L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
+                }
+            }
+            std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
+                         kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
+                         kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
+        }
+
+        if (!token_embd.on_gpu) {
+            d_emb_stage.alloc(size_t(kMaxVerifyTokens) * token_embd.row_bytes);
+            std::vector<int> iota(kMaxVerifyTokens);
+            for (int i = 0; i < kMaxVerifyTokens; ++i) iota[i] = i;
+            d_iota.alloc(size_t(kMaxVerifyTokens) * sizeof(int));
+            check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
+            iota_cap = kMaxVerifyTokens;
+        }
+        layer_lora_gen.assign(layers.size(), 0);
+        reset();
+    }
+
+    void alloc_startup_scratch(int min_pool_size, int max_sel_pos) {
         const int M_init = (elastic_enabled && cache.total_rows > 0) ? kMaxVerifyTokens : std::max(prefill_chunk, kMaxVerifyTokens);
         const int ch = streams * width;
 
         if (has_mtp || has_dflash) {
-            verify_snap_slots = has_dflash ? df_max_n : mtp_snap_slots;
             if (has_any_ple) d_ple_prev_first.alloc(size_t(verify_snap_slots) * d_ple_prev.bytes);
             const int ssm_ch_alloc = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
             for (GpuLayer& L : layers) {
@@ -12402,32 +12453,7 @@ struct GpuModel::Impl {
             d_row_updates.alloc(size_t(2) * n_experts * sizeof(int2));
         }
 
-        max_idx_k_cap = max_idx_k;
-        max_idx_q_cap = max_idx_q;
         alloc_activation_scratch(M_init);
-
-        if (elastic_enabled || kv_mode != KvMode::F16) {
-            size_t kv_b = 0;
-            for (const GpuLayer& L : layers) {
-                if (!L.is_recurrent) {
-                    kv_b += L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
-                }
-            }
-            std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
-                         kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
-                         kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
-        }
-
-        if (!token_embd.on_gpu) {
-            d_emb_stage.alloc(size_t(kMaxVerifyTokens) * token_embd.row_bytes);
-            std::vector<int> iota(kMaxVerifyTokens);
-            for (int i = 0; i < kMaxVerifyTokens; ++i) iota[i] = i;
-            d_iota.alloc(size_t(kMaxVerifyTokens) * sizeof(int));
-            check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
-            iota_cap = kMaxVerifyTokens;
-        }
-        layer_lora_gen.assign(layers.size(), 0);
-        reset();
     }
 
     int max_idx_k_cap = 256;

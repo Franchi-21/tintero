@@ -641,6 +641,8 @@ With Q4_K_M, the routed experts take 16.9 GiB and the rest of the model 3.0 GiB,
 
 Under elastic VMM the cache is an upper limit. KV grows on demand and shrinks the cache when it needs room. When the context limit is set with `--ctx` and its KV does not fit beside resident experts, the engine starts in cache mode by itself, so a long prompt does not run out of memory halfway.
 
+If another application uses VRAM while the host expert cache is loading, the initial scratch buffers may no longer fit. On an allocation failure, the engine can reclaim space from elastic expert pools and retry scratch setup once. It keeps the buffers already allocated and preserves each pool’s minimum capacity. If the pools cannot shrink or the retry fails, startup still reports an error. For persistent pressure, raise `TINTERO_QWEN4_VRAM_RESERVE_MIB` or lower `TINTERO_QWEN4_EXPERT_CACHE_MIB`.
+
 The expert traffic below was counted on the DGX Spark. Prompts were the four `--suite code` prompts, run twice in one process, with greedy decoding, thinking off and a 512-token reply each. The host pool was limited to 8 GiB, roughly what a 16 GB machine gets. Steady state is the second round.
 
 | Cache cap | MTP head | Misses per token, steady | Uploaded per token | Read from disk per token |
