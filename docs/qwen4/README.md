@@ -116,6 +116,26 @@ On SM89, each warp decodes 16 output rows of IQ expert weights directly into ten
 
 In a separate A–B–B–A run on an L4 with the same memory limit and prompts, median 8,192-token prefill rose from 2,393 to 2,515 tokens/s (+5.1%, ba4e2218 versus 2025dddd). Each launch read the prompt twice with prefix reuse disabled. Both the first and second reads improved in each pair. The greedy and sampled decode medians changed by less than 0.2%. These measurements use the L4's compute and memory bandwidth.
 
+For sparse attention with 256 channels per head and Q8 KV, SM89 warps now stage their own K and V tiles. Each warp loads the transposed values directly into tensor-core registers. On another L4 run with the same setup, the sparse kernel took 369 ms instead of 498 ms in an 8K profile. Unprofiled A–B–B–A median prefill rose from 2,598 to 2,743 tokens/s (+5.6%, c78cdb32 versus bb8107bc). The first and second reads both improved in each pair.
+
+### Q5_K and Q6_K layers in the mixed IQ3_XXS checkpoint
+
+The dense projections use several weight types even when the file is labeled IQ3_XXS. The multi-token path now unpacks pairs of Q5_K scales together and decodes four signed Q6_K values with one packed subtraction. A second paired run isolated these changes and the switch to four rows per thread block. It used the same L4 setup, prompts and generation settings as the decode comparison above. The two runs have separate baselines.
+
+| Median tokens/s | bb8107bc | 04da6bbc |
+|---|---:|---:|
+| Greedy prose | 117.5 | 120.0 |
+| Greedy code | 136.0 | 139.5 |
+| Sampled prose | 78.9 | 79.5 |
+| Sampled code | 115.6 | 117.1 |
+| 8,192-token prefill | 2,669 | 2,678 |
+
+Output IDs agreed on every paired request, including an 8K prefix repeated and then extended to 16K. All three builds produced byte-identical first-token logits and the same 32 output IDs after the repeated 131,040-token input.
+
+For a separate warm-cache check, each process alternated six requests per prompt in greedy mode. Excluding the first request per prompt, the median gains over ten samples per build were 0.46% for prose and 0.60% for code. The last process pair favored the baseline. The small decode gains depend on run conditions.
+
+A second 131,040-token prompt interleaved source code with three two-word phrases at 10%, 50% and 90% depth. Both c78cdb32 and 04da6bbc recovered all three associations twice. All four runs agreed on the first-token logits byte for byte and on the 32 generated IDs. In launch order, prefill took 112.7 s (candidate), 54.1 s and 56.2 s (baseline), and 52.4 s (candidate). The first run was much slower, so these timings do not establish a long-context speedup. This single retrieval prompt covers only one aspect of long-context quality.
+
 ## Concurrent requests and prefix slots
 
 Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
