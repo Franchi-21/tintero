@@ -175,13 +175,16 @@ for line in sys.stdin:
             "TINTERO_QWEN4_COMPACT_MTP": "1",
             "TINTERO_QWEN4_RETAIN_SHORT": "1",
             "TINTERO_QWEN4_REQUEST_VICTIMS": "1",
-            "TINTERO_QWEN4_DRAFT_VOCAB": "98304",
+            "TINTERO_QWEN4_DRAFT_VOCAB_FILE": "data/qwen4-draft/qwen4-code-es-40960.u32",
+            "TINTERO_QWEN4_DRAFT_FIFO": "8192",
             "TINTERO_QWEN4_SUFFIX_EDIT": "1",
             "TINTERO_QWEN4_SUFFIX_STATE_ONLY": "1",
             "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
             "TINTERO_QWEN4_PREFIX_SPREAD": "1",
         }
         env = server.child_env(coding)
+        table = ROOT / env["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]
+        self.assertEqual(table.stat().st_size, 40960 * 4)
         for key, value in extra.items():
             self.assertEqual(env[key], value)
         stock["env"].update(extra)

@@ -81,7 +81,11 @@ For code completions and repeated edits on a memory-constrained GPU, try the [IQ
 ./tintero.sh --config docs/qwen4/native-iq3-xxs-code.json
 ```
 
-It keeps the 131,072-token context, sampling settings and full target vocabulary. MTP searches 98,304 draft rows when the last 32 tokens are within that range. The expert cache chooses victims by age and frequency when all offloaded experts fit in host RAM. The suffix drafter tracks single-token renames, and three checkpoints spread across a long prompt take about 192 MiB of extra host RAM. To switch back, restart with `native-iq3-xxs.json`.
+It keeps the 131,072-token context, sampling settings and full target vocabulary. MTP searches a [40,960-token table](../../data/qwen4-draft/README.md) plus up to 8,192 distinct out-of-table IDs from the current prompt and generated text. Start the engine in the repository root so it can resolve the table path. To restore the previous draft search, remove `TINTERO_QWEN4_DRAFT_VOCAB_FILE` and `TINTERO_QWEN4_DRAFT_FIFO` from the coding preset and set `TINTERO_QWEN4_DRAFT_VOCAB=98304`.
+
+On an L4 with 8,848 MiB free, the compact proxy used 18.4 MiB, down from 91.9 MiB. The engine started with 4,309 expert slots, up from 4,239. Across two runs per policy in reverse order, sampled Python and Rust rose from 119.58 to 122.45 decode tokens/s including the first and repeated requests. The six other coding cases rose from 108.23 to 109.51 tokens/s. The benchmark used MTP5, temperature 1, top-p 0.95 and top-k 20. Both policies matched the serial Q8 reference.
+
+The expert cache chooses victims by age and frequency when all offloaded experts fit in host RAM. The suffix drafter tracks single-token renames, and three checkpoints spread across a long prompt take about 192 MiB of extra host RAM. To switch back, restart with `native-iq3-xxs.json`.
 
 The IQ3_XXS filename describes a mixed quantization. In the first shard, 66 of the 123 routed expert tensors use IQ3_S (7.09 GiB), 10 use IQ3_XXS (0.96 GiB) and the remaining 47 use IQ1_M, IQ2 variants or Q4_K. A GPU profile can therefore show more time in IQ3_S kernels while running this preset. To check a local shard, run this from the repository root.
 
@@ -349,7 +353,7 @@ On an L4 with 10,600 MiB free, IQ3_XXS, Q8 KV, lazy cache warmup and no prefix r
 
 #### Coding preset measurements
 
-The [coding preset](native-iq3-xxs-code.json) and [general preset](native-iq3-xxs.json) ran in ABBA order on an L4 with 8,848 MiB free before launch. The engine started with 4,239 GPU expert slots and all offloaded experts in host RAM. Each process used temperature 1, top-p 0.95 and top-k 20. Decode rates pool tokens after the first over decode time. Latency includes prompt processing.
+The earlier [coding preset](native-iq3-xxs-code.json) with the 98,304-row limit and the [general preset](native-iq3-xxs.json) ran in ABBA order on an L4 with 8,848 MiB free before launch. The engine started with 4,239 GPU expert slots and all offloaded experts in host RAM. Each process used temperature 1, top-p 0.95 and top-k 20. Decode rates pool tokens after the first over decode time. Latency includes prompt processing.
 
 | Request | General tok/s | Coding tok/s | General latency | Coding latency |
 |---|---:|---:|---:|---:|
