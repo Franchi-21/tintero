@@ -4133,6 +4133,59 @@ void test_experts_mma(int C, int F, int S) {
     CU(cudaFree(blobs)); CU(cudaFree(device_pool));
 }
 
+#ifdef STRATA_USE_HIP
+// A single row of tokens takes the generic loop. Compare every verification
+// width against that loop with the same weights, separate inputs and padded ld.
+void test_q8_verify_widths() {
+    const char* mv = std::getenv("IK2_Q8_TILE_MV");
+    const char* fdot = std::getenv("IK2_Q8_FDOT2");
+    if (fdot && std::atoi(fdot)) return;
+    constexpr int N = 35, ld = 39, HD = 12, KD = 7;
+    constexpr int output_size = 9 * ld;  // Keep a guard row even at T=8.
+    constexpr int guard = 0xa5;
+    std::mt19937 gen(9451);
+    for (int K : {2304, 3072}) {
+        std::vector<int8_t> weights(N * K);
+        std::vector<uint16_t> scales(N * K / 32), inputs(3 * 8 * K);
+        for (auto& w : weights) w = (int8_t)gen();
+        for (auto& d : scales) d = f2h_host((1 + gen() % 256) * 0x1p-14f);
+        for (auto& v : inputs) v = f2h_host((int(gen() % 2048) - 1024) * 0x1p-10f);
+        auto* q = dev(weights);
+        auto* d = dev(scales);
+        auto* x = dev(inputs);
+        auto* y = dev_n<float>(output_size);
+        for (bool separate : {false, true}) {
+            if (!separate && mv && !std::atoi(mv)) continue;
+            auto project = [&](int start, int count) {
+                auto* in = x + start * K;
+                auto* out = y + start * ld;
+                if (separate)
+                    k::rdna3_q8_tile_qkv_sep(q, d, N, K, HD, KD, in, in + 8 * K, in + 16 * K, count, out, ld, 0);
+                else
+                    k::q8_tile(q, d, N, K, in, count, out, ld, 0);
+            };
+            CU(cudaMemset(y, 0, output_size * sizeof(float)));
+            for (int t = 0; t < 8; ++t) project(t, 1);
+            const auto reference = host(y, 8 * ld);
+            std::vector<float> expected(output_size);
+            for (int T = 2; T <= 8; ++T) {
+                // Only the N active values per token may overwrite the guard bytes.
+                std::memset(expected.data(), guard, output_size * sizeof(float));
+                for (int t = 0; t < T; ++t)
+                    std::copy_n(reference.data() + t * ld, N, expected.data() + t * ld);
+                CU(cudaMemset(y, guard, output_size * sizeof(float)));
+                project(0, T);
+                const auto actual = host(y, output_size);
+                char label[96];
+                std::snprintf(label, sizeof label, "Q8 verify vs single (K=%d T=%d separate=%d)", K, T, separate);
+                expect_true(label, !std::memcmp(actual.data(), expected.data(), output_size * sizeof(float)));
+            }
+        }
+        release({q, d, x, y});
+    }
+}
+#endif
+
 void test_q8_verify_tile() {
     constexpr int N = 35, K = 256, ld = 39;
     std::vector<int8_t> weights(N * K);
@@ -5178,6 +5231,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_USE_HIP
     test_experts_mma(2304, 1152, 1);
     test_rdna3_speculative_kernels();
+    test_q8_verify_widths();
 #endif
 #ifdef STRATA_USE_HIP
     test_sequence_attention(257, 8, false, false, true);
