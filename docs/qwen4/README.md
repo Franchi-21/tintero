@@ -215,6 +215,16 @@ On an L4 with 10,600 MiB free, Q8 KV and five MTP steps, median warm throughput 
 
 Across nine additional prompts, four greedy runs per prompt reduced total decode time by 1.0%. The Spanish and Chinese prompts showed no gain. All 36 greedy outputs and 18 sampled outputs (temperature 1, top-k 20, top-p 0.95, seed 42) matched single-token decoding over 128 tokens. The sampled runs had inconsistent verification times, so they only establish parity.
 
+#### MTP startup after long prompts
+
+Windowed prefill uploads several chunks of token embeddings through one pinned host buffer. The engine now waits for each upload to finish before overwriting that buffer. This can change the proposals compared with older builds that reused it early.
+
+When the MTP experts are resident, eligible prompt chunks larger than 16 tokens now update only keys, values and the pooled index. The target model supplies the residual for the next chunk. The MTP block still runs in full when proposing tokens.
+
+Both builds in this comparison protected the host buffer. On an L4 with 10,600 MiB free, the change reduced median time from the first to the second output token from 100 to 76 ms after an 8,192-token prompt. Median prompt plus decode time fell from 2,922 to 2,818 ms for 32 output tokens and from 3,656 to 3,526 ms for 128. Throughput over the last 96 tokens was similar at 139.1 and 139.8 tokens/s.
+
+The eight processes ran in ABBA then BAAB order with Q8 KV, 1,024-token chunks, five MTP steps, a 0.55 threshold, strict verification and the 90,112-token draft vocabulary. Timings use warm greedy requests without prefix reuse. Generated IDs and proposal traces matched across builds for all 40 greedy requests and eight sampled requests. Only the sampled requests enabled prefix caching.
+
 #### Cumulative strict verification results
 
 The first strict implementation (`784acc62`) and `1e780075` ran on the same L4 with 10,600 MiB free, Q8 KV and a 131,072-token context limit. Both used five MTP steps, a 0.55 threshold and single-token verification arithmetic. The newer build used the IQ3_XXS preset's larger routed batch and lazy expert loading plus the optional 90,112-token draft vocabulary. These figures measure the combined changes since the first strict build. The default MTP path uses different arithmetic.

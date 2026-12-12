@@ -14255,6 +14255,22 @@ struct GpuModel::Impl {
         }
     }
 
+    int update_prefill_pools(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
+        const int pools = (start_pos_host + M) / L.pool_size;
+        const int completed = pools - start_pos_host / L.pool_size;
+        if (is_sm89() && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
+            qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
+                d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
+                L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);
+        } else {
+            qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
+                d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
+                L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), M, eps,
+                snap_verifying(M) ? L.d_pool_sum_first.as<float>() : nullptr);
+        }
+        return pools;
+    }
+
     // FP16 tensor-core / Split-KV attention for a multi-token chunk. The keys, values, queries and index keys
     // of the chunk are already computed. Returns false when the layer needs the FP32 kernels.
     bool run_attention_mma(GpuLayer& L, int M, int start_pos_host, bool graph_mode = false,
@@ -14298,18 +14314,7 @@ struct GpuModel::Impl {
             launch_qsa_small_m(L, M, start_pos_host, graph_mode, selected_stride,
                                sel_buf, vis_buf, usesel_buf, pscores_buf, stream, false);
         } else {
-            const int pools = (start_pos_host + M) / L.pool_size;
-            const int completed = pools - start_pos_host / L.pool_size;
-            if (is_sm89() && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
-                qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
-                    d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-                    L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);
-            } else {
-                qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
-                    d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-                    L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), M, eps,
-                    snap_verifying(M) ? L.d_pool_sum_first.as<float>() : nullptr);
-            }
+            const int pools = update_prefill_pools(L, M, start_pos_host, graph_mode);
             if (pools > L.top_pools) {
                 dense_linear(L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M);
                 qsa_q_norm_rope_kernel<<<dim3(L.index_heads, M), 32, 0, stream>>>(
@@ -14443,9 +14448,8 @@ struct GpuModel::Impl {
                                    cudaMemcpyDeviceToDevice, stream), "keep pooled-key sum");
     }
 
-    // Normalise, rotate and store the keys and values of M tokens of the selected sequence, and normalise and
-    // rotate their queries in place. Token m sits at position d_pos + m.
-    void store_kv_rope_q(GpuLayer& L, int M, float* k, const float* v, float* qg) {
+    // Store keys and values for positions d_pos through d_pos + M - 1.
+    void store_kv(GpuLayer& L, int M, float* k, const float* v) {
         if (kv_mode == KvMode::Q4) {
             attn_k_store_chunk_q4_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
                 k, v, L.d_k_norm, d_rope_freq.as<float>(),
@@ -14464,7 +14468,10 @@ struct GpuModel::Impl {
                 L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
                 attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
         }
+    }
 
+    void store_kv_rope_q(GpuLayer& L, int M, float* k, const float* v, float* qg) {
+        store_kv(L, M, k, v);
         attn_q_norm_rope_chunk_kernel<<<dim3(attn_heads, M), 32, 0, stream>>>(
             qg, L.d_q_norm, d_rope_freq.as<float>(),
             attn_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
@@ -19770,6 +19777,19 @@ struct GpuModel::Impl {
         const bool was_verifying = verifying;
         verifying = false;   // Nothing the MTP block reads is ever undone by main-model verify.
         run_mixer_read(L.attn_mixer, M);
+        // Prompt rows get their next residual from the target. Only KV and the
+        // pooled index survive this pass of the single MTP block.
+        if (!want_draft && M > kMaxVerifyTokens && mtp_is_resident && (!L.pool_size || attention_mma_fits(L))) {
+            dense_linear(L.attn_k, d_hidden.as<float>(), d_k.as<float>(), M);
+            dense_linear(L.attn_v, d_hidden.as<float>(), d_v.as<float>(), M);
+            store_kv(L, M, d_k.as<float>(), d_v.as<float>());
+            if (L.pool_size > 0) {
+                dense_linear(L.idx_k_proj, d_hidden.as<float>(), d_idx_k.as<float>(), M);
+                update_prefill_pools(L, M, start_pos, false);
+            }
+            verifying = was_verifying;
+            return {-1, 0.0f};
+        }
         run_attention(L, M, start_pos, false);
         run_combine(L.id, M);
         run_mixer_read(L.ffn_mixer, M);
