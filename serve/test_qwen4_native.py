@@ -172,6 +172,9 @@ for line in sys.stdin:
         extra = {
             "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
             "TINTERO_QWEN4_RECENT_VICTIMS": "1",
+            "TINTERO_QWEN4_COMPACT_MTP": "1",
+            "TINTERO_QWEN4_RETAIN_SHORT": "1",
+            "TINTERO_QWEN4_REQUEST_VICTIMS": "1",
             "TINTERO_QWEN4_DRAFT_VOCAB": "98304",
             "TINTERO_QWEN4_SUFFIX_EDIT": "1",
             "TINTERO_QWEN4_PREFIX_WINDOWS": "3",

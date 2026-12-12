@@ -11443,6 +11443,11 @@ struct GpuModel::Impl {
     int kv_mapped_ctx = 0;
     int kv_floor_ctx = 0;
     bool in_prefill_mode = false;
+    bool retain_short = false;
+    const bool compact_mtp = env_flag("TINTERO_QWEN4_COMPACT_MTP");
+    const bool retain_graphs = env_flag("TINTERO_QWEN4_RETAIN_SHORT");
+    const bool favor_request = env_flag("TINTERO_QWEN4_REQUEST_VICTIMS");
+    uint32_t request_start = 0;
     int alloc_scratch_M = 0;
 
     // Split hit/miss MoE overlap & opt-in cold-expert pruning knobs
@@ -12345,12 +12350,13 @@ struct GpuModel::Impl {
         }
         if (has_mtp) {
             const size_t rows = static_cast<size_t>(std::max(prefill_chunk, kMaxVerifyTokens));
-            d_last_residual.alloc(rows * ch * sizeof(float));
+            // Keep the MTP history across mode changes. The two work buffers can follow the active row count.
+            if (!compact_mtp) d_last_residual.alloc(rows * ch * sizeof(float));
             d_verify_residual.alloc(size_t(kMaxVerifyTokens) * ch * sizeof(float));
             d_mtp_h.alloc(rows * ch * sizeof(float));
             d_mtp_h.zero(stream);
             d_mtp_chain_h.alloc(size_t(ch) * sizeof(float));
-            d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
+            if (!compact_mtp) d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
             d_draft_id.alloc(sizeof(int));
             d_draft_pick.alloc(sizeof(DraftPick));
             if (layers[n_layers].pool_size > 0) {
@@ -12656,6 +12662,10 @@ struct GpuModel::Impl {
         const int ssm_ch = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
         const int ssm_vw = ssm_val_heads * ssm_dim;
 
+        if (has_mtp && compact_mtp) {
+            d_last_residual.alloc(size_t(M) * ch * sizeof(float));
+            d_mtp_cat.alloc(size_t(M) * 2 * ch * sizeof(float));
+        }
         d_tokens.alloc(size_t(M) * sizeof(int));
         d_residual.alloc(size_t(M) * ch * sizeof(float));
         d_norm.alloc(size_t(M) * ch * sizeof(float));
@@ -12771,6 +12781,10 @@ struct GpuModel::Impl {
     void shrink_activation_scratch(int M) {
         if (alloc_scratch_M <= M) return;
         destroy_graphs();
+        if (has_mtp && compact_mtp) {
+            d_last_residual.free();
+            d_mtp_cat.free();
+        }
         d_tokens.free();
         d_residual.free();
         d_norm.free();
@@ -12837,8 +12851,9 @@ struct GpuModel::Impl {
         if (M <= kMaxVerifyTokens) return;
         const size_t need_win = (W > prefill_chunk && window_supported())
             ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + draft_window_bytes(W) + (size_t(384) << 20)) : 0;
+        const size_t mtp_row = has_mtp && compact_mtp ? size_t(3) * streams * width * sizeof(float) : 0;
         const size_t need_act = (alloc_scratch_M < M)
-            ? size_t(M) * (size_t(380) << 10) + lora_scratch_bytes(M) : 0;
+            ? size_t(M) * ((size_t(380) << 10) + mtp_row) + lora_scratch_bytes(M) : 0;
         const size_t updates = fuse_window_residual(W) ? size_t(W) * (width + streams) * sizeof(float) : 0;
         const size_t need_extra = need_win + updates + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
         if (elastic_enabled && cache.total_rows > 0) {
@@ -12850,6 +12865,10 @@ struct GpuModel::Impl {
                 }
             }
         }
+        // Keeping a small first chunk avoids recapturing the decode graphs on every request.
+        retain_short = retain_graphs && W == M && M <= 64 && pos == 0 &&
+                       host_store.all_in_ram && elastic_enabled && cache.total_rows > 0 &&
+                       sequences.size() <= 1 && has_mtp && !has_dflash && !zero_copy_slabs_ready;
         alloc_activation_scratch(M);
         in_prefill_mode = true;
     }
@@ -12875,8 +12894,14 @@ struct GpuModel::Impl {
         }
         check_cuda(cudaStreamSynchronize(stream), "sync before decode mode");
         flush_win_offs_to_prefill_freq();
-        release_prefill_scratch();
-        shrink_activation_scratch(decode_scratch_rows());
+        size_t remain = 0, cap = 0;
+        const bool retain = retain_short && alloc_scratch_M <= 64 &&
+            cudaMemGetInfo(&remain, &cap) == cudaSuccess && remain >= (size_t(448) << 20);
+        retain_short = false;
+        if (!retain) {
+            release_prefill_scratch();
+            shrink_activation_scratch(decode_scratch_rows());
+        }
         grow_vram_pools();
         if (zero_copy_slabs_ready) {
             fill_free_vram_rows_from_host();
@@ -13471,6 +13496,7 @@ struct GpuModel::Impl {
     }
 
     void reset() {
+        request_start = cache.call;
         image_prompt = {};
         combine_pending = false;
         mtp_backlog.clear();
@@ -17096,7 +17122,9 @@ struct GpuModel::Impl {
                     if (P.stamp[r] == cur_call) continue;
                     const uint32_t age = cur_call - P.stamp[r];
                     const int freq = std::min<int>(64, cache.seen_freq[P.owner[r]]);
-                    const int64_t rank = int64_t(age) - credit * freq;
+                    // Compare unsigned ages so a wrap in cache.call preserves request order.
+                    const bool current = favor_request && age < uint32_t(cur_call - request_start);
+                    const int64_t rank = int64_t(age) - credit * freq - (current ? 8192 : 0);
                     if (best < 0 || rank > best_rank) {
                         best = r;
                         best_rank = rank;
@@ -20259,7 +20287,7 @@ struct GpuModel::Impl {
                     const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
                     const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
                     const size_t need_act = (alloc_scratch_M < prefill_chunk)
-                        ? size_t(prefill_chunk) * (size_t(380) << 10) : 0;
+                        ? size_t(prefill_chunk) * ((size_t(380) << 10) + (has_mtp && compact_mtp ? 3 * row_bytes_f : 0)) : 0;
                     const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)
                         + (size_t(256) << 20) + min_free;
                     const size_t budget = free_b + d_win_res.bytes + shrinkable_pool_bytes();

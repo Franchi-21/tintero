@@ -107,6 +107,8 @@ When testing `TINTERO_QWEN4_PREFILL_WINDOW=16384`, keep `TINTERO_QWEN4_WIN_MOE_B
 
 Keep `TINTERO_QWEN4_PREFILL_CHUNK` fixed when testing bitwise parity. On one L4 with 10,600 MiB free, an 8,192-token prompt produced the same 32 greedy IDs with 512, 1,024 and 2,048-token chunks. The final prompt logits differed, and each alternative shared 19 of its top 20 candidates with the 1,024-token run. Median warm prefill rates with CUDA timing events were 3,037, 3,209 and 3,075 tokens/s respectively, with prefix reuse disabled.
 
+On a separate 8,192-token code edit with 8,848 MiB free, the coding preset's original 1,024-token chunks, 8,192-token window and 8,192-token MoE batch reached a warm median of 3,037 tokens/s on an L4. Halving just the window gave 2,645 tokens/s. Halving just the MoE batch gave 2,936 tokens/s. Both kept the initial logits and all 32 greedy tokens identical. Doubling just the chunk gave 2,958 tokens/s and changed token three on all three runs. This test disabled prefix reuse and used serial Q8 verification.
+
 On an L4 with 10,600 MiB free, the larger expert batch raised median warm prefill throughput from 2,986 to 3,083 tokens/s (+3.24%). Eight processes ran in ABBA then BAAB order. Each read the same 8,192 tokens three times with prefix reuse disabled and strict MTP verification enabled. The last two reads per process counted as warm. Across all reads the medians were 2,968 and 3,062 tokens/s. The initial logits matched byte for byte and all 32 greedy output IDs agreed in separate checks at 5,283, 8,192 and 131,040 input tokens. On the longest input, expert uploads increased from 147 to 153 GiB.
 
 The short 32-token continuations after warm 8K reads ran at 49.39 and 48.98 tokens/s respectively. These timings include expert cache misses after prefill. With prefix reuse and sampling enabled (temperature 1, top-k 20, top-p 0.95, seed 42), both batch sizes also generated identical IDs on an 8K request, an exact repeat and an extension to 131,040 tokens.
@@ -124,6 +126,22 @@ Short prompts can produce different continuations after the parity fixes. With a
 ### Expert cache across topic changes
 
 For sessions that switch topics frequently, try `TINTERO_QWEN4_FAST_CACHE_DECAY=1`. On an L4 with 10,600 MiB free, each process alternated code and prose three times, then cycled through SQL, Rust, Spanish and Chinese twice. With strict five-step MTP, a 90,112-token draft vocabulary and prefix reuse disabled, total decode uploads per process dropped from 74.64 to 56.78 GiB for greedy generation and from 82.81 to 62.45 GiB with sampling. Each reply had 256 tokens. On the second four-topic cycle, aggregate decode throughput improved by 2.7–5.7% across four paired runs. On repeated greedy code and prose, throughput fell by up to 3.6%. The preset retains the longer interval.
+
+### Switching between short code requests
+
+The coding preset adjusts two MTP work buffers to the current batch size. At a chunk size of 1,024, reducing both to 16 rows during decode frees 94.5 MiB on Qwen4-35B-A3B. The engine can keep up to 64 rows after a short initial prompt to reuse captured CUDA graphs. The actual change in available expert slots depends on free VRAM and the other buffers retained. With sampled eviction, experts used since the last sequence reset get extra protection when the cache fills.
+
+An L4 started with 8,848 MiB free and all offloaded experts in host RAM. Four fresh processes ran the modified preset, control, control and modified preset in order. Both used fast verification, temperature 1, top-p 0.95, top-k 20 and seed 42. Each process generated 256 tokens for Python and Rust twice, with no prefix reuse between languages. The edit generated 128 tokens. Rates pool generated tokens after the first over decode time.
+
+| Request | Control (tok/s) | Modified (tok/s) |
+| --- | ---: | ---: |
+| First Python and Rust pair | 113.42 | 113.55 |
+| Second pair | 115.48 | 118.24 |
+| Greedy Python | 133.03 | 133.70 |
+| 8K edit, first request | 101.78 | 103.11 |
+| 8K edit, cached prefix | 135.33 | 138.41 |
+
+The first 8K edit took 0.35% longer including prefill. In a separate single comparison at 130,304 input tokens, the first request took 0.59% longer overall. Decode with a cached prefix rose from 89.38 to 90.71 tokens/s. Across the fixed-length, mixed-code and long-context tests, all 134 speculative responses matched the serial Q8 reference in token IDs and first-token logits. Set the three options below to 0 to reproduce the control.
 
 ### Eviction when long contexts leave fewer expert slots
 
@@ -570,6 +588,9 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Positive upper limit in MiB for the VRAM expert cache (unset for automatic sizing), including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_SAMPLE_VICTIMS` | Set to 1 to choose evictions by age and recent use among 16 cache rows during decode. Requires all offloaded experts in host RAM. Default 0. |
 | `TINTERO_QWEN4_RECENT_VICTIMS` | Give recency more weight when sampled eviction is active and the cache holds less than 30% of the offloaded experts. Default 0. Enabled in the IQ3_XXS coding preset. |
+| `TINTERO_QWEN4_COMPACT_MTP` | Resize the last residual and MTP concatenation buffers with the activation scratch space. Default 0, enabled in the coding preset. |
+| `TINTERO_QWEN4_RETAIN_SHORT` | Allow single-sequence MTP to keep scratch buffers and CUDA graphs after initial chunks of up to 64 tokens with at least 448 MiB free. Requires an elastic expert cache backed by host RAM. Default 0, enabled in the coding preset. |
+| `TINTERO_QWEN4_REQUEST_VICTIMS` | In sampled eviction, reduce the eviction score of experts used since reset by 8,192 layer visits. Default 0, enabled in the coding preset. |
 | `TINTERO_QWEN4_FAST_CACHE_DECAY` | Set to 1 to halve expert cache scores and admission frequencies every 8 decode calls instead of 64. Try this when requests frequently switch topics. Repeated prompts can slow down. Default 0. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
