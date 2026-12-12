@@ -369,6 +369,8 @@ In an ABBA comparison on an L4 with 10,600 MiB free, the sampled 8K Python edit 
 
 Check `edit_file_present` alongside speed for synthetic edits. It reports whether the complete renamed file appears with the expected lines, after thinking for chats. A length cutoff can leave the file incomplete even when all tokens match the reference. The original 8K completion uses an 80-character prefix ending in `def su`. Use `--edit-line-prefix` to end before the first function instead. Keep the two workloads separate when comparing timings.
 
+For a complete edit, `edit_file_tokens` counts generated tokens through the last character of the first correct file. It includes thinking and any introductory text. `edit_file_ms` measures wall time from sending the request until the benchmark receives that token, including prefill. `edit_tail_tokens` and `edit_tail_ms` cover the remaining output through the last token. These four fields are null if the requested file is missing or incomplete. The benchmark locates the file after generation so a later token that changes its final line cannot produce a false success. Full-response throughput and token comparisons still use every output token.
+
 ```sh
 python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --edit-line-prefix --length 512 --suffix-first
 ```

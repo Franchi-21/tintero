@@ -10,16 +10,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
-def generate(proc, prompt, length, sampled, seed, prefix=False, stop_tokens=()):
+def generate(proc, prompt, length, sampled, seed, prefix=False, stop_tokens=(), *, arrivals=None):
     sampling = "temperature=1 top_k=20 top_p=0.95" if sampled else "temperature=0"
     stops = "".join(f" stop_token={token}" for token in stop_tokens)
+    start = time.perf_counter_ns() if arrivals is not None else None
     proc.stdin.write(f"GEN {length} {sampling} seed={seed}{stops} {prompt}\n")
     proc.stdin.flush()
     tokens = []
     for line in proc.stdout:
         if line.startswith("T "):
+            if arrivals is not None:
+                arrivals.append((time.perf_counter_ns() - start) / 1e6)
             tokens.append(int(line.split()[1]))
         elif line.startswith("ERR"):
             raise RuntimeError(line.strip())
@@ -86,16 +90,18 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                 raise RuntimeError(f"requested {suffix_cap} suffix proposals, engine supports {limit}")
             for rep in range(args.repeat):
                 for name, prompt in prompts.items():
-                    result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix, args.stop_token)
+                    arrivals = [] if edit_checks and name in edit_checks else None
+                    result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix,
+                                      args.stop_token, arrivals=arrivals)
                     if not result["tokens"] or (not steps and result["offered"]):
                         raise RuntimeError("invalid generation or unexpected drafts in the reference")
                     if steps and result["generated"] > 2 and not result["offered"]:
                         raise RuntimeError("no drafts offered")
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
-                    if edit_checks and name in edit_checks:
+                    if arrivals is not None:
                         tokenizer, prefix = edit_checks[name]
-                        result.update(edit_metrics(tokenizer.decode(result["tokens"]), prefix))
+                        result.update(edit_delivery(tokenizer, result["tokens"], prefix, arrivals))
                     if workspaces and name in workspaces:
                         text = bench_frontend(args.model)[0].decode(result["tokens"])
                         result["workspace_correct"] = workspace_correct(text, workspaces[name])
@@ -157,18 +163,50 @@ def report(inputs, threshold, output):
 """
 
 
-def edit_metrics(text, prefix):
-    """Check the requested file independently of token parity or a length cutoff."""
-    expected = EDIT_SOURCE.replace("threshold", "cutoff").rstrip("\n")
+def edit_file_end(text, prefix):
+    """Character offset just after the first complete, correct file in generated text."""
     if prefix is None:
-        # The chat template opens thinking before the first sampled token.
-        _, _, answer = text.partition("</think>")
+        thinking, marker, answer = text.partition("</think>")
+        offset = len(thinking) + len(marker)
     else:
         answer = prefix + text
-    lines = answer.removesuffix("<|im_end|>").splitlines()
-    target = expected.splitlines()
-    found = any(lines[i:i + len(target)] == target for i, line in enumerate(lines) if line == target[0])
-    return {"edit_file_present": found}
+        offset = -len(prefix)
+    answer = answer.removesuffix("<|im_end|>")
+    target = EDIT_SOURCE.replace("threshold", "cutoff").splitlines()
+    content = answer.splitlines()
+    for i, line in enumerate(content):
+        if line == target[0] and content[i:i + len(target)] == target:
+            lines = answer.splitlines(keepends=True)
+            return offset + sum(map(len, lines[:i + len(target) - 1])) + len(target[-1])
+    return None
+
+
+def edit_metrics(text, prefix):
+    return {"edit_file_present": edit_file_end(text, prefix) is not None}
+
+
+def edit_delivery(tokenizer, tokens, prefix, arrivals):
+    """Locate the file offline so checking the stream never stalls generation."""
+    text = tokenizer.decode(tokens)
+    end = edit_file_end(text, prefix)
+    result = dict(edit_file_present=end is not None, edit_file_tokens=None,
+                  edit_file_ms=None, edit_tail_tokens=None, edit_tail_ms=None)
+    if end is None:
+        return result
+    # Match the final text, including the last line. An incomplete line can
+    # look correct until the next token appends more characters to it.
+    through_file = text[:end]
+    lo, hi = 1, len(tokens)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if tokenizer.decode(tokens[:mid]).startswith(through_file):
+            hi = mid
+        else:
+            lo = mid + 1
+    elapsed = arrivals[lo - 1]
+    result.update(edit_file_tokens=lo, edit_file_ms=elapsed,
+                  edit_tail_tokens=len(tokens) - lo, edit_tail_ms=arrivals[-1] - elapsed)
+    return result
 
 
 @lru_cache(maxsize=1)
