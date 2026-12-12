@@ -3775,6 +3775,25 @@ void test_rdna3_small_dense() {
     release({dy, dw, dx});
 }
 
+// Exact integer products isolate row order, both K halves and accumulation across tiles.
+void test_hip_wmma_layout() {
+    constexpr int T = 16, N = 16, K = 64;
+    std::vector<uint16_t> x(T * K), w(N * K);
+    std::vector<float> expected(T * N);
+    for (int row = 0; row < T; ++row) {
+        for (int k = 0; k < K; ++k) x[row * K + k] = f2h_host(float(row * K + k));
+        for (int col = 0; col < N; ++col)
+            expected[row * N + col] = float(4 * (row * K + col) + 96);
+    }
+    for (int col = 0; col < N; ++col)
+        for (int k = col; k < K; k += 16) w[col * K + k] = f2h_host(1.f);
+    auto *dx = dev(x), *dw = dev(w);
+    auto* y = dev_n<float>(T * N);
+    k::rdna3_dense_gemm(dw, N, K, dx, T, y, N, 0);
+    expect_true("Wave32 WMMA fragment layout and accumulation", host(y, T * N) == expected);
+    release({y, dw, dx});
+}
+
 void test_rdna3_dense_gemm() {
     constexpr int K = 192, N = 141, T = 79, ld = N + 9;
     auto x = fvec(T * K), w = fvec(N * K);
@@ -5112,6 +5131,7 @@ int main(int argc, char** argv) {
     test_rdna3_equal_attention_scores();
     test_rdna3_dense_output_prefill();
     test_rdna3_small_dense();
+    test_hip_wmma_layout();
     test_rdna3_dense_gemm();
     test_rdna3_expert_groups();
     test_rdna3_expert_gemm(k::kIQ4_NL, 96, "RDNA3 WMMA IQ4_NL expert GEMM");

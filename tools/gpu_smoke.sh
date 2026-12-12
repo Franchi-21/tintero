@@ -116,7 +116,7 @@ run_smoke() {
 
     local -a runtime=() devices=() cmake_args
     if [[ $backend == hip ]]; then
-        cmake_args=(-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
+        cmake_args=(-DSTRATA_ENABLE_HIP=ON "-DCMAKE_HIP_ARCHITECTURES=${TINTERO_HIP_ARCH:-gfx1100}" "-DGPU_TARGETS=${TINTERO_HIP_ARCH:-gfx1100}"
                     -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm)
         if [[ -n ${TINTERO_HIP_IMAGE:-} ]]; then
             runtime=(docker run --pull=never --rm --network none --user "$(id -u):$(id -g)"

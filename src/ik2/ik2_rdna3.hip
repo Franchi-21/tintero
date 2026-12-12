@@ -1,4 +1,5 @@
 #include "ik2_kernels.cuh"
+#include "ik2_wmma.cuh"
 #include <hip/hip_fp16.h>
 #include <cstdio>
 #include <cstdlib>
@@ -111,8 +112,8 @@ template <int Type>
 __device__ __forceinline__ Float8 matrix_product(Half16 a, Half16 b, Float8 sum) {
     // Accumulate independently rounded 16-channel dots when NVFP4 sub-block scales span many exponents.
     if constexpr (Type == kNVFP4)
-        return sum + __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, Float8{});
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, sum);
+        return sum + ik2::wmma_f16(a, b, Float8{});
+    return ik2::wmma_f16(a, b, sum);
 }
 
 template <bool Gate> constexpr int nv_token_waves = Gate ? 16 : 4;
@@ -145,9 +146,9 @@ __global__ void nv_token_wmma(const uint8_t* const* experts, size_t offset, cons
         }
         Half16 a;
         __builtin_memcpy(&a, x + k, sizeof(a));
-        first = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, g, first);
+        first = ik2::wmma_f16(a, g, first);
         if constexpr (Gate)
-            second = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, u, second);
+            second = ik2::wmma_f16(a, u, second);
     }
     if constexpr (Gate) {
         const float g = first[0] + __shfl_xor(first[0], 16);
@@ -396,7 +397,7 @@ __global__ void dense_q8_wmma(const int8_t* weights, const uint16_t* scales, int
             if (col < N) {
                 b = planar_fragment(weights + (size_t)col * K + k + half * 16, scale);
             }
-            result = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, result);
+            result = ik2::wmma_f16(a, b, result);
         }
     }
 #pragma unroll

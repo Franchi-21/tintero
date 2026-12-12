@@ -171,9 +171,9 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
             if constexpr (!StageKV) {
                 AttnHalf16 k = {};
                 if (key_l < end) k = fragment(kc_tile, (Paged ? page + l * 128 : off) + d * 16);
-                dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k, register_q ? query_reg[d] : query[l][d], dot);
+                dot = ik2::wmma_f16(k, register_q ? query_reg[d] : query[l][d], dot);
             } else {
-                dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(keys[l][d], register_q ? query_reg[d] : query[l][d], dot);
+                dot = ik2::wmma_f16(keys[l][d], register_q ? query_reg[d] : query[l][d], dot);
             }
         }
         if constexpr (!StageKV && !Paged) {
@@ -251,7 +251,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
 #pragma unroll
                 for (int t = 0; t < 16; ++t) value[t] = values[t][16 * d + l];
             } else value = columns[16 * d + l];
-            out[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(prob, value, out[d]);
+            out[d] = ik2::wmma_f16(prob, value, out[d]);
         }
         if constexpr (!Paged || StageKV) __syncthreads();
     }

@@ -1544,7 +1544,7 @@ int main(int argc, char** argv) {
     g_flash = getenv("IK2_FLASH") && std::atoi(getenv("IK2_FLASH"));
     cudaDeviceProp hip_props{};
     CU(cudaGetDeviceProperties(&hip_props, 0));
-    std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "RDNA3 WMMA" : "hipBLAS");
+    std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "Wave32 WMMA" : "hipBLAS");
 #else
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
 #endif
