@@ -10005,11 +10005,11 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
 
-    __shared__ __half s_q[8][264];
+    __shared__ __half s_q[local ? 1 : 8][local ? 1 : 264];
     constexpr int pitch = local ? 40 : 32;
-    __shared__ __align__(16) __half storage[local ? 4 * 32 * 72 : 32 * 264];
+    __shared__ __align__(16) __half storage[local ? 4 * 16 * 72 : 32 * 264];
     auto s_kv = reinterpret_cast<__half (*)[264]>(storage);
-    __half* tile = storage + (local ? warp * 32 * 72 : 0);
+    __half* tile = storage + (local ? warp * 16 * 72 : 0);
     __shared__ float s_scores[8][pitch];
     __shared__ float s_partial[8][pitch];
     __shared__ __half s_probs[8][40];
@@ -10017,16 +10017,18 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     __shared__ float s_m[8], s_l[8], s_alpha[8];
 
     const int vecs = head_dim >> 3;
-    for (int idx = tid; idx < 8 * vecs; idx += 128) {
-        const int h = idx / vecs;
-        const int v = idx - h * vecs;
-        if (h < per_kv) {
-            const __half* qp = qg_half + (size_t(m) * heads + kv_head * per_kv + h) * 2 * head_dim + v * 8;
-            uint4 qv;
-            memcpy(&qv, qp, sizeof(qv));
-            *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = qv;
-        } else {
-            *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = make_uint4(0, 0, 0, 0);
+    if constexpr (!local) {
+        for (int idx = tid; idx < 8 * vecs; idx += 128) {
+            const int h = idx / vecs;
+            const int v = idx - h * vecs;
+            if (h < per_kv) {
+                const __half* qp = qg_half + (size_t(m) * heads + kv_head * per_kv + h) * 2 * head_dim + v * 8;
+                uint4 qv;
+                memcpy(&qv, qp, sizeof(qv));
+                *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = qv;
+            } else {
+                *reinterpret_cast<uint4*>(&s_q[h][v * 8]) = make_uint4(0, 0, 0, 0);
+            }
         }
     }
     if (tid < 8) {
@@ -10046,6 +10048,16 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     const int half_d = (head_dim / 32) * 16;
     const int d_begin = d_half ? half_d : 0;
     const int d_end = d_half ? head_dim : half_d;
+
+    // Each SM89 lane uses the same query fragment for every group of 32 keys.
+    uint32_t query[16] = {};
+    if constexpr (local) {
+        if (group < per_kv) {
+            const __half* qp = qg_half + (size_t(m) * heads + kv_head * per_kv + group) * 2 * head_dim + d_begin + 2 * tig;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) query[i] = shared_pair(qp + 8 * i);
+        }
+    }
 
     const void* k_base = (KV == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const int8_t*>(k_cache_v) + size_t(kv_head) * head_dim)
@@ -10072,23 +10084,27 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         float sc[4] = {};
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (local) {
-            // K is 16 keys x 128 channels, padded by 8 halves per row.
+            // Keep just 16 x 64 halves per warp, with eight halves of padding per row.
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int r = 2 * i + (lane >> 4), v = lane & 15;
-                stage_q8_tile(tile + r * 136 + 8 * v, k_base, ks_base, sel,
-                              j0 + 16 * key_half + r, count, kv_heads, 16 * d_half + v);
-            }
-            __syncwarp();
-            #pragma unroll
-            for (int k = 0; k < 128; k += 16) {
-                uint32_t a[4];
-                const int offset = (lane & 15) * 136 + k + 8 * (lane >> 4);
-                const unsigned addr = __cvta_generic_to_shared(tile + offset);
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr) : "memory");
-                const int col = d_begin + k + 2 * tig;
-                ik2::k::mma16816(sc, a, shared_pair(&s_q[group][col]), shared_pair(&s_q[group][col + 8]));
+            for (int part = 0; part < 2; ++part) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r = 4 * i + (lane >> 3), v = lane & 7;
+                    stage_q8_tile(tile + r * 72 + 8 * v, k_base, ks_base, sel,
+                                  j0 + 16 * key_half + r, count, kv_heads, 16 * d_half + part * 8 + v);
+                }
+                __syncwarp();
+                #pragma unroll
+                for (int k = 0; k < 64; k += 16) {
+                    uint32_t a[4];
+                    const int offset = (lane & 15) * 72 + k + 8 * (lane >> 4);
+                    const unsigned addr = __cvta_generic_to_shared(tile + offset);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr) : "memory");
+                    const int q = part * 8 + k / 8;
+                    ik2::k::mma16816(sc, a, query[q], query[q + 1]);
+                }
+                __syncwarp();
             }
         } else
 #endif
@@ -10131,9 +10147,9 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (local) {
-            // Reuse the tile for V (32 keys x 64 channels) before softmax.
+            // Stage the first 16 values before softmax.
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 const int r = 4 * i + (lane >> 3), v = lane & 7;
                 stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
                               j0 + r, count, kv_heads, warp * 8 + v);
@@ -10190,39 +10206,54 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         }
 
         // 5. Accumulate O += V^T @ P^T via mma16816 over 32 keys, and prefetch next tile's s_pos.
-        for (int t = 0, dt = warp; local ? t < 4 : dt < n_dtiles; ++t, dt += 4) {
-            const int d0 = dt * 16 + group;
-            #pragma unroll
-            for (int k_sub = 0; k_sub < 32; k_sub += 16) {
-                const int k0 = k_sub + 2 * tig;
-                const int k1 = k0 + 8;
-                uint32_t a[4];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                if constexpr (local) {
-                    const int row = k_sub + (lane & 7) + 8 * (lane >> 4);
+        if constexpr (local) {
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                if (part) {
+                    __syncwarp();
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int r = 4 * i + (lane >> 3), v = lane & 7;
+                        stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
+                                      j0 + 16 + r, count, kv_heads, warp * 8 + v);
+                    }
+                    __syncwarp();
+                }
+                const int k0 = part * 16 + 2 * tig;
+                const uint32_t b0 = shared_pair(&s_probs[group][k0]);
+                const uint32_t b1 = shared_pair(&s_probs[group][k0 + 8]);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    uint32_t a[4];
+                    const int row = (lane & 7) + 8 * (lane >> 4);
                     const int col = t * 16 + 8 * ((lane >> 3) & 1);
                     const unsigned addr = __cvta_generic_to_shared(tile + row * 72 + col);
                     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                                  : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr) : "memory");
-                } else
-#endif
-                {
-                    a[0] = wy_pack_h2(s_kv[k0][d0], s_kv[k0 + 1][d0]);
-                    a[1] = wy_pack_h2(s_kv[k0][d0 + 8], s_kv[k0 + 1][d0 + 8]);
-                    a[2] = wy_pack_h2(s_kv[k1][d0], s_kv[k1 + 1][d0]);
-                    a[3] = wy_pack_h2(s_kv[k1][d0 + 8], s_kv[k1 + 1][d0 + 8]);
+                    ik2::k::mma16816(o_acc[t], a, b0, b1);
                 }
-                const uint32_t b0 = shared_pair(&s_probs[group][k0]);
-                const uint32_t b1 = shared_pair(&s_probs[group][k1]);
-                ik2::k::mma16816(o_acc[t], a, b0, b1);
             }
-        }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        if constexpr (local) {
             __syncwarp();
         } else
 #endif
         {
+            for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
+                const int d0 = dt * 16 + group;
+                #pragma unroll
+                for (int k_sub = 0; k_sub < 32; k_sub += 16) {
+                    const int k0 = k_sub + 2 * tig;
+                    const int k1 = k0 + 8;
+                    uint32_t a[4];
+                    a[0] = wy_pack_h2(s_kv[k0][d0], s_kv[k0 + 1][d0]);
+                    a[1] = wy_pack_h2(s_kv[k0][d0 + 8], s_kv[k0 + 1][d0 + 8]);
+                    a[2] = wy_pack_h2(s_kv[k1][d0], s_kv[k1 + 1][d0]);
+                    a[3] = wy_pack_h2(s_kv[k1][d0 + 8], s_kv[k1 + 1][d0 + 8]);
+                    const uint32_t b0 = shared_pair(&s_probs[group][k0]);
+                    const uint32_t b1 = shared_pair(&s_probs[group][k1]);
+                    ik2::k::mma16816(o_acc[t], a, b0, b1);
+                }
+            }
             if (tid < 32 && j0 + 32 < count) {
                 const int j_next = j0 + 32 + tid;
                 s_pos[tid] = (j_next < count) ? (sel ? sel[j_next] : j_next) : -1;
