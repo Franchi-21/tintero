@@ -110,6 +110,12 @@ Each launch alternated a 21-token code prompt and a 14-token prose prompt twice,
 
 In a separate capacity check, both builds processed 131,040 input tokens and generated 32 tokens at the 131,072-position limit. First-token logits matched byte for byte and all 32 token IDs agreed. The input repeated a 32,768-token sequence, so the check measures capacity and numerical parity only.
 
+### SM89 windowed prefill
+
+On SM89, each warp decodes 16 output rows of IQ expert weights directly into tensor-core registers. The block reuses the activations of up to 64 tokens across 128 rows. For IQ2_S and IQ2_XS the warp processes the two 16-weight scales separately, preserving the original floating-point accumulation order.
+
+In a separate A–B–B–A run on an L4 with the same memory limit and prompts, median 8,192-token prefill rose from 2,393 to 2,515 tokens/s (+5.1%, ba4e2218 versus 2025dddd). Each launch read the prompt twice with prefix reuse disabled. Both the first and second reads improved in each pair. The greedy and sampled decode medians changed by less than 0.2%. These measurements use the L4's compute and memory bandwidth.
+
 ## Concurrent requests and prefix slots
 
 Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
