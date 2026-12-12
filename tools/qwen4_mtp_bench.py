@@ -52,7 +52,19 @@ def first_mismatch(reference, tokens):
     return None
 
 
-def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None):
+def storage_read_bytes(pid):
+    """Linux storage reads charged to the engine process, including its worker threads."""
+    if sys.platform == "linux":
+        try:
+            for line in Path(f"/proc/{pid}/io").read_text().splitlines():
+                if line.startswith("read_bytes:"):
+                    return int(line.partition(":")[2])
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None, *, prime=False):
     env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
@@ -88,11 +100,14 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
             limit = int(info.get("suffix_limit", 7))
             if steps and args.suffix_first and limit < suffix_cap:
                 raise RuntimeError(f"requested {suffix_cap} suffix proposals, engine supports {limit}")
-            for rep in range(args.repeat):
+            for rep in range(1 if prime else args.repeat):
                 for name, prompt in prompts.items():
                     arrivals = [] if edit_checks and name in edit_checks else None
+                    before = storage_read_bytes(proc.pid)
                     result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix,
                                       args.stop_token, arrivals=arrivals)
+                    after = storage_read_bytes(proc.pid)
+                    reads = after - before if before is not None and after is not None and after >= before else None
                     if not result["tokens"] or (not steps and result["offered"]):
                         raise RuntimeError("invalid generation or unexpected drafts in the reference")
                     if steps and result["generated"] > 2 and not result["offered"]:
@@ -106,7 +121,16 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                         text = bench_frontend(args.model)[0].decode(result["tokens"])
                         result["workspace_correct"] = workspace_correct(text, workspaces[name])
                         ok &= result["workspace_correct"]
+                    if prime:
+                        if mismatch is not None:
+                            raise RuntimeError(f"draft warmup failed for {name}, first mismatch {mismatch}")
+                        if not ok:
+                            raise RuntimeError(f"incorrect workspace answer during draft warmup for {name}")
+                        print(f"primed {mode} steps={steps} min_p={threshold} prompt={name} "
+                              f"storage_read_bytes={reads}", file=sys.stderr, flush=True)
+                        continue
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
+                                          storage_read_bytes=reads,
                                           stop_tokens=args.stop_token, serial_verify=args.serial_verify,
                                           sampled=args.sampled, seed=args.seed,
                                           suffix_first=args.suffix_first, suffix_after=args.suffix_after,
@@ -363,6 +387,8 @@ def main():
     policy.add_argument("--dflash", type=Path, help="DFlash2 GGUF to sweep instead of embedded MTP")
     parser.add_argument("--length", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=2)
+    parser.add_argument("--prime-drafts", action="store_true",
+                        help="run each draft policy once in a separate process before timing the sweep")
     parser.add_argument("--context", type=int, default=131072)
     parser.add_argument("--sampled", action="store_true", help="use the IQ3_XXS preset sampling parameters")
     parser.add_argument("--seed", type=int, default=42)
@@ -440,9 +466,14 @@ def main():
             parser.error(str(exc))
     reference = {}
     ok = run(args, prompts, 0, 0, reference, edit_checks, workspaces)
-    for steps in args.steps:
-        for threshold in args.min_p:
-            ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces)
+    policies = [(steps, threshold) for steps in args.steps for threshold in args.min_p]
+    if args.prime_drafts:
+        # Rejected drafts can touch PLE rows the serial reference never reads.
+        # Restart before measuring so the warmup cannot seed expert or prefix caches.
+        for steps, threshold in policies:
+            run(args, prompts, steps, threshold, reference, edit_checks, workspaces, prime=True)
+    for steps, threshold in policies:
+        ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces)
     return 0 if ok else 1
 
 

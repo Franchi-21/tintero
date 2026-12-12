@@ -3,10 +3,57 @@ import pathlib
 from types import SimpleNamespace
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import qwen4_mtp_bench as bench
+
+
+class DraftWarmup(unittest.TestCase):
+    def test_reads_distinguish_zero_from_missing(self):
+        with patch.object(bench.sys, "platform", "linux"):
+            for value, expected in [("rchar: 333\nread_bytes: 4096\n", 4096),
+                                    ("read_bytes: 0", 0), ("rchar: 100", None), ("read_bytes: ?", None)]:
+                with patch.object(pathlib.Path, "read_text", return_value=value):
+                    self.assertEqual(bench.storage_read_bytes(99), expected)
+            with patch.object(pathlib.Path, "read_text", side_effect=PermissionError):
+                self.assertIsNone(bench.storage_read_bytes(99))
+
+    def test_prime_starts_fresh_processes_and_keeps_measured_repeats(self):
+        import json
+        import tempfile
+
+        def process(*args, env, **kwargs):
+            proc = MagicMock(pid=123)
+            proc.__enter__.return_value = proc
+            proc.wait.return_value = 0
+            proc.stdout = io.StringIO("INFO mtp=1\nREADY\n")
+            policy = 0 if env["TINTERO_QWEN4_SERIAL_VERIFY"] == "1" else int(env["TINTERO_QWEN4_MTP_STEPS"])
+            proc.requests = [policy]
+            processes.append(proc.requests)
+            return proc
+
+        def generate(proc, prompt, *args, **kwargs):
+            proc.requests.append(prompt)
+            return dict(tokens=[1, 2, 3], generated=3, offered=int(proc.requests[0] > 0),
+                        prompt_ms=2, decode_ms=3)
+
+        processes = []
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt = pathlib.Path(tmp) / "prompt"
+            prompt.write_text("6,7")
+            argv = ["bench", "engine", "model", str(prompt), "--steps", "3", "5",
+                    "--repeat", "2", "--serial-verify", "--prime-drafts"]
+            with patch.object(sys, "argv", argv), patch.object(sys, "stdout", output), \
+                 patch.object(sys, "stderr", io.StringIO()), patch.object(bench.subprocess, "Popen", process), \
+                 patch.object(bench, "generate", generate), patch.object(bench, "storage_read_bytes", side_effect=[100, 4196] * 8):
+                self.assertEqual(bench.main(), 0)
+        self.assertEqual(processes, [[0, "6,7", "6,7"], [3, "6,7"], [5, "6,7"],
+                                     [3, "6,7", "6,7"], [5, "6,7", "6,7"]])
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([x["steps"] for x in rows], [0, 0, 3, 3, 5, 5])
+        self.assertTrue(all(x["storage_read_bytes"] == 4096 for x in rows))
 
 
 class EditChecks(unittest.TestCase):
