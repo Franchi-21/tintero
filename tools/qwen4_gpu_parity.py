@@ -1140,15 +1140,20 @@ def test_fast_verify_tail(engine, tmp, model, draft, env, prompts):
     lines = [f"GEN 17 {sample} {prompt}" for sample, prompt in cases]
     _, refs = serve_requests(engine, model, lines, tmp, dict(settings, TINTERO_QWEN4_SERIAL_VERIFY="1"), draft)
     requests = [f"GEN {n} {sample} {prompt}" for n in lengths for sample, prompt in cases]
-    _, results = serve_requests(engine, model, requests, tmp, settings, draft)
-    ok = len(refs) == len(lines) and len(results) == len(requests)
-    for i, row in enumerate(results):
-        batch, case = divmod(i, len(cases))
-        if case >= len(refs) or batch >= len(lengths):
+    ok = len(refs) == len(lines)
+    runs = []
+    for limit in ("0", "512"):
+        config = dict(settings, TINTERO_QWEN4_DRAFT_VOCAB=limit)
+        _, results = serve_requests(engine, model, requests, tmp, config, draft)
+        if len(results) != len(requests) or not ok:
             return False
-        ref, n = refs[case], lengths[batch]
-        ok &= not (ref["error"] or row["error"])
-        ok &= len(ref["ids"]) == 17 and row["ids"] == ref["ids"][:n]
+        for i, row in enumerate(results):
+            batch, case = divmod(i, len(cases))
+            ref, n = refs[case], lengths[batch]
+            ok &= not (ref["error"] or row["error"])
+            ok &= len(ref["ids"]) == 17 and row["ids"] == ref["ids"][:n]
+        runs.append(results)
+    ok &= any(a["drafts"] != b["drafts"] for a, b in zip(*runs))
     print(f"[{'PASS' if ok else 'FAIL'}] Q8 MTP output limits preserve serial prefixes")
     return ok
 

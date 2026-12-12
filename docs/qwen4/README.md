@@ -253,6 +253,32 @@ done
 
 On an L4 with 10,600 MiB free, IQ3_XXS, Q8 KV, lazy cache warmup and no prefix reuse, warm prefill rose from 1,715 to 3,270 tokens/s. Decode fell from 144 to 134 tokens/s. Mean time for the complete edit fell from 5.66 to 3.46 seconds across two warm runs per setting. One 131,040-token edit with 32 output tokens took 82.58 seconds with chunked prefill and 43.92 seconds with windowed prefill. Both lengths matched the seeded serial Q8 reference. Measure total latency on your own prompt and output lengths, especially for short inputs.
 
+#### Coding with less free VRAM
+
+Try the following settings when the desktop leaves about 8.6 GiB free before loading IQ3_XXS. The first run uses the default eviction policy and full draft search. The second enables both options for that invocation. Unset both variables or set them to zero to restore the control.
+
+```sh
+for settings in '0 0' '1 90112'; do
+    TINTERO_QWEN4_SAMPLE_VICTIMS="${settings% *}" TINTERO_QWEN4_DRAFT_VOCAB="${settings#* }" \
+        python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --code-suite --prefix --suffix-first --seed 107 --repeat 2
+done
+```
+
+With every offloaded expert in host RAM, a full VRAM pool can select an eviction candidate from the next 16 rows on its clock. A row gains 256 layer visits of protection per recent use, capped at 64 uses. The normal frequency decay still applies. The engine skips rows needed by the current call and falls back to its full scan if all sampled rows are busy. The draft vocabulary option affects only the MTP proposal search.
+
+On an L4 starting with 8,848 MiB free, the engine allocated 4,239 expert slots at startup. The following rates aggregate decode tokens after the first token of each 256-token response. Each process repeated a pair of Python and Rust completions, then repeated a group of four tasks covering TypeScript, C++, Go and Python. Each configuration ran twice in opposite orders with seed 42. The table counts only the repeated requests.
+
+| Settings | Python and Rust (tok/s) | All six (tok/s) | Mean time including prompt, all six (ms) |
+|---|---:|---:|---:|
+| Control | 105.54 | 99.79 | 2,772 |
+| Sampled eviction | 112.86 | 105.09 | 2,647 |
+| Draft limit only | 105.29 | 101.03 | 2,741 |
+| Both | 114.12 | 107.08 | 2,603 |
+
+A separate seed 107 run repeated the entire suite in four processes, with both options enabled in the first and last. Warm decode rose from 93.92 to 103.32 tokens/s. Expert uploads across both passes fell from 109.71 to 91.58 GiB per process. All 162 speculative responses across the coding runs and a short prose check matched serial Q8 verification. Both options remain off by default. Capacity and transfer costs depend on the machine and other GPU workloads.
+
+In a separate single pair with both options, repeated 8K Python editing slowed from 161.63 to 152.32 tokens/s. A repeated 130,944-token chat with 128 generated tokens rose from 75.71 to 77.80 tokens/s. All eight speculative outputs matched the serial reference. Keep the default settings for edits until you measure your own workload.
+
 #### Reusing passages during edits
 
 The IQ3_XXS preset enables `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=6` with five-step MTP. To restore the previous policy, set these values to `0` and `2` respectively in the preset. A matching suffix in the prompt or generated text can supply up to seven proposals. The engine runs one MTP step to update its state and sends the copied proposals through normal target verification. A mismatch discards the rest of the proposed passage. Without a match, MTP drafts as usual.
@@ -299,7 +325,7 @@ Each cell covers four replies. The first pair of columns includes the first requ
 
 #### Limiting the MTP draft vocabulary
 
-For an experimental speedup with strict verification, set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` and `TINTERO_QWEN4_DRAFT_VOCAB=90112`. The MTP proxy then searches IDs 0 through 90,111 while the last 32 prompt and generated tokens are in that range. A higher ID restores the full search for the next 32 positions. The target still verifies each proposal with the original vocabulary. The search limit can change draft probabilities, acceptance and the number of verification rounds. Check performance on your own languages and tokenizer before enabling it.
+For an experimental speedup in fast or strict verification, set `TINTERO_QWEN4_DRAFT_VOCAB=90112`. The MTP proxy then searches IDs 0 through 90,111 while the last 32 prompt and generated tokens are in that range. A higher ID restores the full search for the next 32 positions. The target still verifies each proposal with the original vocabulary. The search limit can change draft probabilities, acceptance and the number of verification rounds. Check performance on your own languages and tokenizer before enabling it.
 
 On an L4 with 10,600 MiB free, Q8 KV and five MTP steps, median warm throughput rose from 129.9 to 135.0 tokens/s for code and from 107.5 to 111.7 for English prose. Eight processes ran in ABBA then BAAB order. Each generated 256 tokens for each prompt three times with prefix reuse disabled. The last two pairs counted as warm. All 48 answers matched the saved single-token reference IDs.
 
@@ -440,6 +466,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
 | `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Positive upper limit in MiB for the VRAM expert cache (unset for automatic sizing), including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
+| `TINTERO_QWEN4_SAMPLE_VICTIMS` | Set to 1 to choose evictions by age and recent use among 16 cache rows during decode. Requires all offloaded experts in host RAM. Default 0. |
 | `TINTERO_QWEN4_FAST_CACHE_DECAY` | Set to 1 to halve expert cache scores and admission frequencies every 8 decode calls instead of 64. Try this when requests frequently switch topics. Repeated prompts can slow down. Default 0. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
@@ -455,7 +482,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
 | `TINTERO_QWEN4_SUFFIX_FIRST` | Search for a direct continuation before chaining MTP (default 0). Requires suffix drafting, a prompt of at least `TINTERO_QWEN4_SUFFIX_MIN_PROMPT` tokens (default 256) and a match of at least `TINTERO_QWEN4_SUFFIX_MIN_DIRECT` tokens (default 7, below 4 disables direct matches). The proposal budget is the larger of MTP steps and 1 + suffix max extra, capped at 7. |
 | `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). Single-request fast MTP on SM 8.9 with suffix snapshots supports up to 14 extra tokens. |
-| `TINTERO_QWEN4_DRAFT_VOCAB` | Experimental MTP search limit. Requires the draft proxy and `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`. Set above the shortlist size and below the vocabulary size. Default 0 searches the full vocabulary. |
+| `TINTERO_QWEN4_DRAFT_VOCAB` | Experimental MTP search limit. Requires the draft proxy. Set above the shortlist size and below the vocabulary size. Default 0 searches the full vocabulary. |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |

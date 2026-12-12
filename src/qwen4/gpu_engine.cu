@@ -12165,7 +12165,7 @@ struct GpuModel::Impl {
             }
         }
 
-        if (verify_decode_math && active_draft_proxy) {
+        if (active_draft_proxy) {
             if (const char* v = std::getenv("TINTERO_QWEN4_DRAFT_VOCAB")) {
                 char* end = nullptr;
                 const long rows = std::strtol(v, &end, 10);
@@ -17006,6 +17006,27 @@ struct GpuModel::Impl {
             }
             if (best >= 0) return best;
         } else {
+            // Only a full pool has an owner for every resident row. Recent hits buy
+            // 256 layer visits of protection each, up to 64 hits before decay.
+            static const bool sample = env_flag("TINTERO_QWEN4_SAMPLE_VICTIMS");
+            if (sample && host_store.all_in_ram && P.free_rows == 0) {
+                int best = -1;
+                int64_t best_rank = 0;
+                for (int step = 0; step < std::min(nrows, 16); ++step) {
+                    const int r = P.hand;
+                    if (++P.hand == P.rows) P.hand = base;
+                    if (P.stamp[r] == cur_call) continue;
+                    const uint32_t age = cur_call - P.stamp[r];
+                    const int freq = std::min<int>(64, cache.seen_freq[P.owner[r]]);
+                    const int64_t rank = int64_t(age) - 256 * freq;
+                    if (best < 0 || rank > best_rank) {
+                        best = r;
+                        best_rank = rank;
+                    }
+                }
+                // Fall through to the full clock if this call protects the entire sample.
+                if (best >= 0) return best;
+            }
             if (cache.prefill_lfu && P.free_rows == 0 && P.score_buckets[0] > 0) {
                 int best = -1;
                 uint32_t best_freq = std::numeric_limits<uint32_t>::max();
