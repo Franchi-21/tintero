@@ -4740,6 +4740,12 @@ void test_rdna3_batch_group_block(int T, int ty, int C = 256, int F = 128) {
     release({tok, row, sg, su, wt, inv, x, x16});
     release({h, y, out, href, yref, outref});
 }
+
+// Replay distinct and shared experts at the dimensions used by the gfx1201 verifier.
+void test_inkling_verify_groups() {
+    for (int ty : {k::kIQ4_NL, k::kQ8_0})
+        for (int T : {2, 3}) test_rdna3_batch_group_block(T, ty, 2304, 1152);
+}
 #endif
 
 #ifndef STRATA_USE_HIP
@@ -5065,6 +5071,7 @@ int main(int argc, char** argv) {
                 test_rdna3_batch_group_block(T, ty);
             }
         test_rdna3_batch_group_block(16, k::kNVFP4, 320, 64);
+        test_inkling_verify_groups();
         return g_fail ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--fp4-batch")) {
@@ -5192,6 +5199,7 @@ int main(int argc, char** argv) {
     for (int T : {4, 16, 32, 64})
         for (int ty : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) test_rdna3_batch_group_block(T, ty);
     test_rdna3_batch_group_block(16, k::kNVFP4, 320, 64);
+    test_inkling_verify_groups();
 #endif
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
