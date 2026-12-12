@@ -1000,6 +1000,39 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
                           cold, warm)
 
 
+def test_prefix_fork(engine, model, tmp, draft):
+    """Repeatedly edit a suffix spanning multiple chunks, then resume appending."""
+    c = 40
+    original = [(7 * i + 3) % 120 for i in range(7 * c + 3)]
+
+    def edit(at, delta):
+        return original[:at] + [(x + delta) % 120 for x in original[at:]]
+
+    branch = edit(4 * c + 5, 2)
+    steps = [
+        ("cold", original, 0),
+        ("first edit at boundary", edit(4 * c, 1), 0),
+        ("second edit", branch, 4 * c),
+        ("repeat", branch, len(branch)),
+        ("edit inside chunk", original, 4 * c),
+        ("append", original + [3, 5], 4 * c),
+        ("append again", original + [3, 5, 7], 7 * c),
+        ("earlier edit", edit(2 * c + 1, 3), 0),
+        ("back to original", original, 2 * c),
+        ("truncate at checkpoint", original[:2 * c], 0),
+        ("extend aligned prompt", original, 2 * c),
+        ("change first token", edit(0, 4), 0),
+    ]
+    lines = [request_line(prompt) for _, prompt, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW=str(4 * c),
+               TINTERO_QWEN4_EXPERT_CACHE_MIB="4", TINTERO_QWEN4_MTP_STEPS="2",
+               TINTERO_QWEN4_PREFIX_FORK="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("repeated suffix edits", [(name, reuse, False) for name, _, reuse in steps],
+                          cold, warm)
+
+
 def test_verify_decode_math(engine, model, tmp, draft, label):
     """Compare cached greedy verification directly with GPU single-token decoding."""
     prompts = [[1, 5, 17, 42, 99, 3], [(i * 7 + 3) % 120 for i in range(40)]]
@@ -1740,6 +1773,9 @@ def main():
             ok = ref_ids == ids and logits.size > 0 and np.array_equal(ref_logits, logits)
             print(f"[{'PASS' if ok else 'FAIL'}] {label} window vs chunked prefill")
             all_ok &= ok
+
+        if not test_prefix_fork(engine, split1, tmp, draft):
+            all_ok = False
 
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.

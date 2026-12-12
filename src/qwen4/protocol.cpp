@@ -272,8 +272,8 @@ struct Session {
     std::mt19937_64 draft_rng{std::random_device{}()};
 
     // TINTERO_QWEN4_PREFIX=1: the tokens of the last text prompt read in full. The model keeps
-    // its state at the end of that prompt and at `prefix.boundary`, the last chunk boundary
-    // before the end (0 when the prompt is a single chunk). Empty when nothing can be restored.
+    // its state at the end of that prompt and at a complete chunk before the end.
+    // A zero boundary means only the end can be restored.
     struct Prefix {
         std::vector<int> tokens;
         size_t boundary = 0;
@@ -461,6 +461,11 @@ struct Session {
         const size_t shared = cache &&
             (archive || (prefix_ablate == req.ablate && prefix_lora_generation == req.lora_generation))
             ? shared_prefix(plan, images, req.prompt) : 0;
+        // For repeated edits, save the last complete chunk shared by both prompts.
+        // Choose before clearing the previous prompt. Extensions still advance the checkpoint.
+        const bool fork = shared >= chunk_sz && shared < total && shared < prefix.tokens.size() &&
+                          env_flag("TINTERO_QWEN4_PREFIX_FORK");
+        const size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -498,8 +503,6 @@ struct Session {
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
         if (gpu_model) {
-            // The last chunk boundary before the end of the prompt.
-            const size_t boundary = (total - 1) / chunk_sz * chunk_sz;
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
             size_t read = reused;
             for (size_t off = reused; off < total && !stop; off += step_w) {

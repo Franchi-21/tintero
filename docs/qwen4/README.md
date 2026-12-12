@@ -95,6 +95,16 @@ On an L4 with 10,600 MiB free, distributing IQ expert work across token tiles ra
 
 Short prompts can produce different continuations after the parity fixes. With a 14-token prose prompt, the previous cached and fully resident builds diverged at generated token 14. With the fixes, the initial logits matched bit for bit and all 256 greedy tokens agreed between the two memory configurations.
 
+### Repeated edits to a shared document
+
+For multiple questions or edits that change a long suffix, start the IQ3_XXS preset with
+`TINTERO_QWEN4_PREFIX_FORK=1 ./tintero.sh --config docs/qwen4/native-iq3-xxs.json`.
+When two prompts diverge, the engine moves the chunk checkpoint to the last complete chunk they share. A third request can reuse that checkpoint if it shares those tokens. The prompt-end checkpoint still handles exact repeats and extensions from an aligned end. Leave this option off for mostly append-only traffic, since the first extension after a fork can replay a longer partial conversation.
+
+On an L4 with 10,600 MiB free, the default checkpoint for an 8,192-token prompt was at 7,168. Editing token 6,145 forced a full read with either setting. On the next three edits, the new policy reused 6,144 tokens per request. Median prompt time fell from 3.055 s to 1.086 s across six such requests per policy in A–B–B–A order. Including 32 generated tokens per request, their combined time fell from 21.51 s to 9.46 s. Both policies used 134,425,632 device bytes for checkpoints. All 32 requests in the comparison matched the initial logits and generated IDs of a separate run without prefix caching. This measures reuse with a warm file cache, 1,024-token chunks, Q8 KV and strict MTP verification.
+
+In a separate 131,040-token retrieval check, editing token 128,001 took 52.47 s of prefill. Returning to the original document reused 128,000 tokens and took 1.71 s. The model recovered all three phrases at 10%, 50% and 90% depth. The restored request matched all 248,320 initial logits byte for byte and all 21 generated IDs of the original request.
+
 ### L4 decode comparison
 
 Parallel expert grouping and CUDA byte permutations for IQ4_XS reduced decode time on the same mixed IQ3_XXS checkpoint. The table shows median tokens/s on one L4 with 10,600 MiB free before launch. Both builds used Q8 KV, five MTP steps and a 131,072-token context limit. Prefix reuse and saved expert profiles were disabled.
@@ -273,6 +283,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
+| `TINTERO_QWEN4_PREFIX_FORK=1` | With prefix caching enabled, save the last complete chunk shared by two prompts when their endings differ. Use this for repeated edits or questions about the same document. The first edit may still require a full read. Appending to an edited prompt can replay more of the tail. Default off. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
 | `TINTERO_QWEN4_DRAFT_N_SAMPLED` | DFlash2 draft tokens per round when `temperature > 0` and `TINTERO_QWEN4_DRAFT_N` is unset, from 1 to 7 (default 5). |
