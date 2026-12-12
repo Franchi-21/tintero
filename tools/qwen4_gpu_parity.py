@@ -312,7 +312,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
-                     low_bit: bool = False):
+                     low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -332,12 +332,10 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ssm_taps = 4
 
     # Attention + QSA (layer 3) - head_dim=256 to exercise exact Qwen4 GQA register layout!
-    attn_heads = 4
     attn_kv_heads = 2
     attn_head_dim = 256
     rope_dim = 64
     pool_size = 4
-    idx_top_k = 16       # top_pools = 4 -> prompts > 16 tokens exercise sparse QSA top-k!
     idx_heads = 4
     idx_dim = 128
 
@@ -1266,6 +1264,29 @@ def test_ple_host(engine, model, tmp):
     return True
 
 
+def test_sparse_q8_tiles(engine: Path, tmp: Path):
+    # Eight queries per KV head. With 64 selected keys and three new tokens
+    # in the last pool, attention has two full tiles and a masked tail.
+    folder = tmp / "sparse_q8"
+    folder.mkdir()
+    model, _, _ = build_mini_qwen4(folder, attn_heads=16, idx_top_k=64)
+    prompt = [(i * 7 + 3) % 120 for i in range(131)]
+    cpu_ids, cpu_logits, _, _ = run_engine(engine, model, prompt, 1, "cpu", folder / "cpu.bin")
+    # Keep the chunk boundaries fixed and compare both Q8 attention paths.
+    # The unquantized CPU cache can change later near-ties.
+    env = {"TINTERO_QWEN4_KV_Q8": "1", "TINTERO_QWEN4_PREFILL_CHUNK": "160"}
+    ref_ids, _, _, _ = run_engine(engine, model, prompt, 16, "gpu", folder / "reference.bin",
+                                  dict(env, TINTERO_QWEN4_NO_FLASH_ATTN="1"))
+    ids, logits, _, _ = run_engine(engine, model, prompt, 16, "gpu", folder / "flash.bin",
+                                   dict(env, TINTERO_QWEN4_NO_FLASH_ATTN="0"))
+    denom = float(np.linalg.norm(cpu_logits) * np.linalg.norm(logits))
+    cos = float(np.dot(cpu_logits, logits) / denom) if denom > 0 else 0.0
+    ok = len(ids) == 16 and ids == ref_ids and ids[:1] == cpu_ids and cos > 0.999
+    print(f"[{'PASS' if ok else 'FAIL'}] sparse Q8 KV across tiles, cosine={cos:.6f}, "
+          f"{sum(a == b for a, b in zip(ids, ref_ids))}/16 tokens vs non-flash")
+    return ok
+
+
 def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
     """Verify Q4_0 KV cache produces finite logits with high cosine similarity vs FP32 reference."""
     ok = True
@@ -1511,6 +1532,8 @@ def main():
                         print("  stderr:", err.strip())
                         all_ok = False
 
+        if not test_sparse_q8_tiles(engine, tmp):
+            all_ok = False
         if not test_kv_q4(engine, single, tmp, expected):
             all_ok = False
 
