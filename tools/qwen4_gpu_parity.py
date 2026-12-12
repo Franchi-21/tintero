@@ -1636,9 +1636,30 @@ def main():
                     print("  stderr:", (res_err + cache_err).strip())
                     all_ok = False
 
+        # Exercise the routed gate/up and down projections with both 16- and 32-weight scales.
+        # The existing low-bit fixture only uses IQ3_S on down projections.
+        routed_dir = tmp / "routed_iq"
+        routed_dir.mkdir()
+
+        def routed_iq(tensors):
+            rng = np.random.default_rng(42)
+            formats = [(GGML_IQ3_S, GGML_IQ2_XS), (GGML_IQ3_XXS, GGML_IQ2_S),
+                       (GGML_IQ2_XXS, GGML_IQ4_XS)]
+            result = []
+            for name, shape, typ, data in tensors:
+                if name.endswith("_exps.weight"):
+                    gate, down = formats[int(name.split(".")[1]) % len(formats)]
+                    typ = down if "ffn_down_exps" in name else gate
+                    data = make_quant_bytes(rng, shape, typ, 0.04)
+                result.append((name, shape, typ, data))
+            return result
+
+        routed_model, _, _ = build_mini_qwen4(routed_dir, transform_tensors=routed_iq)
+
         # Exercise multiple token tiles of the same expert and a non-windowed tail.
         # The window changes scheduling only, so require exact logits as well as IDs.
-        for label, model in (("IQ3_XXS/IQ4_XS", extra_model), ("IQ2/3", lowbit_model)):
+        for label, model in (("IQ3_XXS/IQ4_XS", extra_model), ("IQ2/3", lowbit_model),
+                             ("routed IQ", routed_model)):
             prompt = [(i * 11 + 5) % 120 for i in range(301)]
             env = {"TINTERO_QWEN4_PREFILL_CHUNK": "64", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3",
                    "TINTERO_QWEN4_DENSE_Q8": "1"}

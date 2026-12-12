@@ -35,6 +35,7 @@
 #include <utility>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8602,6 +8603,141 @@ __device__ __forceinline__ void stage_iq_qs64_i8(const uint8_t* __restrict__ blk
     }
     dst_d[2 * half_id + 0] = db0;
     dst_d[2 * half_id + 1] = db1;
+}
+
+constexpr int kRegisterRows = 128, kRegisterTokens = 64;
+
+// Stage one 256-column activation tile per block. Each warp decodes 16 output
+// rows straight into the MMA registers, reusing them across 64 routed tokens.
+template <Quant Q, bool GateUp>
+__global__ void moe_tile_register_kernel(const uint8_t* __restrict__ weights, const uint8_t* __restrict__ up_exps,
+                                         size_t row_bytes, size_t expert_bytes, const int8_t* __restrict__ xq,
+                                         const __half2* __restrict__ xds, const int* __restrict__ exp_offsets,
+                                         const int* __restrict__ bucket_tok,
+                                         std::conditional_t<GateUp, __half, float>* __restrict__ out, int K, int N,
+                                         const int* __restrict__ slot_of, int exp_begin, int slot_base) {
+#if QWEN4_DEVICE_SM80
+    static_assert(is_iq_mma_i8_type(Q));
+    constexpr int projections = GateUp ? 2 : 1;
+    constexpr bool split = is_iq_mma_two_half_scales(Q);
+    const int expert = exp_begin + blockIdx.z;
+    const int start = exp_offsets[expert];
+    const int out_start = start - slot_base;
+    const int count = exp_offsets[expert + 1] - start;
+    if (int(blockIdx.y) * kRegisterTokens >= count) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, tig = lane & 3;
+    const int row = blockIdx.x * kRegisterRows + warp * 16 + group;
+    const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
+    // Eight warps stage 16 rows per iteration. Pad the shared strides
+    // to spread the activation vectors and scales across banks.
+    const int slot = tid >> 4;
+    const int segment = tid & 15;
+    __shared__ __align__(16) int8_t sx[kRegisterTokens][256 + 16];
+    __shared__ float ds[8][kRegisterTokens + 4];
+    for (int t0 = blockIdx.y * kRegisterTokens; t0 < count; t0 += gridDim.y * kRegisterTokens) {
+        const int tokens = min(kRegisterTokens, count - t0);
+        float acc[projections][8][4] = {};
+        for (int k = 0; k < K; k += 256) {
+            #pragma unroll
+            for (int r = slot; r < kRegisterTokens; r += 16) {
+                int tok = 0;
+                if (r < tokens) tok = GateUp ? bucket_tok[start + t0 + r] : out_start + t0 + r;
+                const size_t off = size_t(tok) * K + k;
+                *reinterpret_cast<uint4*>(&sx[r][segment * 16]) =
+                    *reinterpret_cast<const uint4*>(xq + off + segment * 16);
+                if (segment < 8) ds[segment][r] = __low2float(xds[(off >> 5) + segment]);
+            }
+            __syncthreads();
+            #pragma unroll 2
+            for (int sub = 0; sub < 8; ++sub) {
+                uint32_t a[projections][4];
+                float d[projections][2], hi[projections][2];
+                #pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    // Windowed INT8 projections have K and N divisible by 256.
+                    const size_t offset =
+                        base + size_t(row + 8 * z) * row_bytes + size_t(k >> 8) * iq_dp4a_block_bytes(Q);
+                    #pragma unroll
+                    for (int u = 0; u < projections; ++u) {
+                        const uint8_t* b = (u ? up_exps : weights) + offset;
+                        float scale, delta;
+                        int32_t w0, w1;
+                        decode8_iq_i8<Q>(b, 4 * sub + tig, scale, w0, w1, delta);
+                        if constexpr (split) {
+                            // Each lane decoded eight adjacent weights. Swap one
+                            // word between lanes 0/2 and 1/3 so each MMA gets
+                            // four words with the same 16-weight scale.
+                            const int other = __shfl_xor_sync(0xffffffffu, tig < 2 ? w1 : w0, 2);
+                            const float other_d = __shfl_xor_sync(0xffffffffu, scale, 2);
+                            hi[u][z] = tig < 2 ? other_d : scale;
+                            if (tig < 2)
+                                w1 = other;
+                            else {
+                                w0 = other;
+                                scale = other_d;
+                            }
+                        }
+                        d[u][z] = scale;
+                        a[u][z] = w0;
+                        a[u][z + 2] = w1;
+                    }
+                }
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    if (g * 8 >= tokens) break;
+                    // Match the word order of the weight fragment. A single
+                    // scale permits both words of each lane to stay adjacent.
+                    const int col = split ? 8 * (tig & 1) + 4 * (tig >> 1) : 8 * tig;
+                    uint32_t b0, b1;
+                    if constexpr (split) {
+                        b0 = shared_u32_i8(&sx[g * 8 + group][32 * sub + col]);
+                        b1 = shared_u32_i8(&sx[g * 8 + group][32 * sub + col + 16]);
+                    } else {
+                        const uint2 bx = *reinterpret_cast<const uint2*>(&sx[g * 8 + group][32 * sub + col]);
+                        b0 = bx.x;
+                        b1 = bx.y;
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < projections; ++u) {
+                        int32_t lo[4] = {}, upper[4] = {};
+                        if constexpr (split) {
+                            ik2::k::mma16816_s8(lo, a[u][0], a[u][1], b0);
+                            ik2::k::mma16816_s8(upper, a[u][2], a[u][3], b1);
+                        } else
+                            ik2::k::mma16832_s8(lo, a[u], b0, b1);
+                        #pragma unroll
+                        for (int i = 0; i < 4; i++) {
+                            const float dx = ds[sub][g * 8 + 2 * tig + (i & 1)];
+                            float& value = acc[u][g][i];
+                            if constexpr (split)
+                                value =
+                                    fmaf(dx, fmaf(d[u][i >> 1], float(lo[i]), hi[u][i >> 1] * float(upper[i])), value);
+                            else
+                                value = fmaf(d[u][i >> 1] * dx, float(lo[i]), value);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = t0 + 8 * g + 2 * tig + (i & 1);
+                const int rr = row + 8 * (i >> 1);
+                if (idx >= count) continue;
+                const float v = acc[0][g][i];
+                const size_t dst = size_t(out_start + idx) * N + rr;
+                if constexpr (GateUp)
+                    out[dst] = __float2half_rn(v * d_sigmoid(v) * acc[1][g][i]);
+                else
+                    out[dst] = v;
+            }
+        }
+    }
+#endif
 }
 
 template <Quant Q>
@@ -17885,11 +18021,19 @@ struct GpuModel::Impl {
                         dispatch_quant(gate.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, tile_splits(kQ8TileTokens), ne), q8_block, 0, stream>>>(
-                                    gate.data, up_data, gate.row_bytes, gate.expert_bytes,
-                                    d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
-                                    d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
-                                    width, ff_dim, slots_of, e0, slot_base);
+                                if (is_sm89()) {
+                                    moe_tile_register_kernel<Q::value, true><<<dim3(ff_dim / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
+                                        gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                                        d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                                        width, ff_dim, slots_of, e0, slot_base);
+                                } else {
+                                    moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, tile_splits(kQ8TileTokens), ne), q8_block, 0, stream>>>(
+                                        gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                                        d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                                        width, ff_dim, slots_of, e0, slot_base);
+                                }
                             }
                         });
                     }
@@ -17920,10 +18064,17 @@ struct GpuModel::Impl {
                         dispatch_quant(down.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, tile_splits(kQ8DownTokens), ne), q8_block, 0, stream>>>(
-                                    down.data, down.row_bytes, down.expert_bytes,
-                                    d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                                    d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                                if (is_sm89()) {
+                                    moe_tile_register_kernel<Q::value, false><<<dim3(width / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
+                                        down.data, nullptr, down.row_bytes, down.expert_bytes,
+                                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), nullptr, d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                                } else {
+                                    moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, tile_splits(kQ8DownTokens), ne), q8_block, 0, stream>>>(
+                                        down.data, down.row_bytes, down.expert_bytes,
+                                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                                }
                             }
                         });
                     }
