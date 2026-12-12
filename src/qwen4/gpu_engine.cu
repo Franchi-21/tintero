@@ -10704,13 +10704,19 @@ __global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t
                     sum[r][t] = fmaf(d, dot, sum[r][t]);
                 }
             } else if constexpr (Q == QUANT_Q5_K) {
-                const float d = load_half_u8(blk), dm = load_half_u8(blk + 2);
-                const uint8_t* sc = blk + 4;
+                // Each 176-byte block starts with two half scales and 12 packed scale/min bytes.
+                const uint4 meta = *reinterpret_cast<const uint4*>(blk);
+                const float d = __half2float(__ushort_as_half(meta.x & 0xffff));
+                const float dm = __half2float(__ushort_as_half(meta.x >> 16));
                 const uint8_t high_bits = blk[16 + lane];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const int scale = j < 4 ? sc[j] & 63 : (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4);
-                    const int minval = j < 4 ? sc[j + 4] & 63 : (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+                    const int shift = (j & 3) * 8;
+                    const int a = (meta.y >> shift) & 255;
+                    const int bmin = (meta.z >> shift) & 255;
+                    const int packed = (meta.w >> shift) & 255;
+                    const int scale = j < 4 ? a & 63 : (packed & 15) | ((a >> 6) << 4);
+                    const int minval = j < 4 ? bmin & 63 : (packed >> 4) | ((bmin >> 6) << 4);
                     const int nibble = (blk[48 + (j / 2) * 32 + lane] >> (4 * (j & 1))) & 15;
                     const float weight = fmaf(d * scale, float(nibble | (((high_bits >> j) & 1) << 4)), -dm * minval);
                     #pragma unroll
@@ -10778,6 +10784,7 @@ bool launch_verify_k_rows(const TensorView& tv, const float* x, float* y, int M,
     if (N <= 1024 || N % 4 || K % 256 || (reinterpret_cast<uintptr_t>(x) & 15) ||
         (reinterpret_cast<uintptr_t>(tv.data) & 3) || (tv.row_bytes & 3)) return false;
     if (tv.type != QUANT_Q6_K && tv.type != QUANT_Q4_K && tv.type != QUANT_Q5_K && tv.type != QUANT_IQ4_XS) return false;
+    if (tv.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(tv.data) | tv.row_bytes) & 15)) return false;
     with_exact_token_count_2_8(M, [&](auto nt) {
         constexpr int NT = decltype(nt)::value;
         const dim3 threads(32, 4);
