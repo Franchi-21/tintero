@@ -177,6 +177,7 @@ for line in sys.stdin:
             "TINTERO_QWEN4_REQUEST_VICTIMS": "1",
             "TINTERO_QWEN4_DRAFT_VOCAB": "98304",
             "TINTERO_QWEN4_SUFFIX_EDIT": "1",
+            "TINTERO_QWEN4_SUFFIX_STATE_ONLY": "1",
             "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
             "TINTERO_QWEN4_PREFIX_SPREAD": "1",
         }

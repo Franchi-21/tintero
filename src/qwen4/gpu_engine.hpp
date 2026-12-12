@@ -111,7 +111,8 @@ public:
     int suffix_limit() const;
     int draft(int token);
     int draft_vocab_limit() const;
-    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false);
+    // state_only permits an empty result when the caller already has a direct suffix draft.
+    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);

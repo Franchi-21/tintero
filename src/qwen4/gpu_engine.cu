@@ -13688,6 +13688,7 @@ struct GpuModel::Impl {
 
     // Batched decode of independent sequences: products of M rows through the single-token kernels' arithmetic
     // (each row bit-identical to its own M = 1 product), reading each weight once for all rows.
+    const bool suffix_state_only = env_flag("TINTERO_QWEN4_SUFFIX_STATE_ONLY");
     const bool verify_decode_math = env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
     bool exact_rows = false;
 
@@ -19640,7 +19641,7 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_mtp_h.as<float>() + ch, d_last_residual.ptr, size_t(M - 1) * ch * sizeof(float),
                                            cudaMemcpyDeviceToDevice, stream), "shift residual rows");
             }
-            run_mtp(tokens, M, start_pos, false);
+            run_mtp_pick(tokens, M, start_pos, MtpPass::Prompt);
             check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_last_residual.as<float>() + size_t(M - 1) * ch,
                                        size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "keep last residual");
             tick(kDraft, M);
@@ -19832,10 +19833,13 @@ struct GpuModel::Impl {
         return out;
     }
 
-    // One pass of the MTP block over M tokens at positions start_pos.., reading d_mtp_h.
-    // Returns {id, prob} for the token it predicts after the last one, or {-1, 0} when want_draft is false.
-    // When save_chain_h is true, saves the last token's MTP residual into d_mtp_chain_h for chained drafting.
-    DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false, int limit = 0) {
+    enum class MtpPass { Prompt, DirectSuffix, Draft };
+
+    // Only Draft needs a prediction. Chained drafts also retain the final residual.
+    DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, MtpPass pass,
+                           bool save_chain_h = false, int limit = 0) {
+        const bool want_draft = pass == MtpPass::Draft;
+        const bool advance = pass == MtpPass::DirectSuffix;
         const int ch = streams * width;
         const bool mtp_is_resident = (layers[n_layers].slot_of() == nullptr);
         const bool can_mtp_graph = want_draft && (M >= 1 && M <= kGemvMaxTokens) &&
@@ -19939,15 +19943,16 @@ struct GpuModel::Impl {
         const bool was_verifying = verifying;
         verifying = false;   // Nothing the MTP block reads is ever undone by main-model verify.
         run_mixer_read(L.attn_mixer, M);
-        // Prompt rows get their next residual from the target. Only KV and the
-        // pooled index survive this pass of the single MTP block.
-        if (!want_draft && M > kMaxVerifyTokens && mtp_is_resident && (!L.pool_size || attention_mma_fits(L))) {
+        // Prompt rows and direct suffix drafts get their next residual from the
+        // target. Only KV and the pooled index survive this single MTP block.
+        if (!want_draft && (M > kMaxVerifyTokens || advance) && mtp_is_resident && (!L.pool_size || attention_mma_fits(L))) {
             dense_linear(L.attn_k, d_hidden.as<float>(), d_k.as<float>(), M);
             dense_linear(L.attn_v, d_hidden.as<float>(), d_v.as<float>(), M);
             store_kv(L, M, d_k.as<float>(), d_v.as<float>());
             if (L.pool_size > 0) {
                 dense_linear(L.idx_k_proj, d_hidden.as<float>(), d_idx_k.as<float>(), M);
-                update_prefill_pools(L, M, start_pos, false);
+                // Match the small-batch pool update used by the normal draft graph.
+                update_prefill_pools(L, M, start_pos, advance);
             }
             verifying = was_verifying;
             return {-1, 0.0f};
@@ -19983,14 +19988,10 @@ struct GpuModel::Impl {
         return pick;
     }
 
-    int run_mtp(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false) {
-        return run_mtp_pick(tokens, M, start_pos, want_draft, save_chain_h).id;
-    }
-
     // Propose up to `count` (1..kMaxMtpSteps) speculative tokens after `token`, chaining the
     // MTP block's own residual for steps j >= 1 (gated by mtp_min_p) and restoring its pool_sum
     // afterwards so the next real backlog pass overwrites speculative positions cleanly.
-    std::vector<int> draft_multi(int token, int count, int limit = 0) {
+    std::vector<int> draft_multi(int token, int count, int limit = 0, bool state_only = false) {
         count = std::clamp(count, 1, kMaxMtpSteps);
         enter_decode_mode();
         ensure_kv_capacity(std::min(max_ctx, pos + count + 1));
@@ -20007,7 +20008,15 @@ struct GpuModel::Impl {
         const bool will_chain = (count > 1 && pos + 1 < max_ctx);
         std::vector<int> drafts;
         drafts.reserve(count);
-        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), true, will_chain, limit);
+        if (state_only && suffix_state_only && count == 1 && !verify_decode_math && !exact_rows &&
+            is_sm89() && width == 2048 && image_prompt.images.empty() && !ablate &&
+            !active_lora_generation && sequences.size() <= 1 && expert_lora_rank == 0 &&
+            layers[n_layers].slot_of() == nullptr) {
+            run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::DirectSuffix);
+            tick(kDraft, 1);
+            return drafts;
+        }
+        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::Draft, will_chain, limit);
         drafts.push_back(first.id);
 
         if (will_chain && first.id >= 0 && first.id < vocab && (mtp_min_p <= 0.0f || first.prob >= mtp_min_p)) {
@@ -20024,7 +20033,7 @@ struct GpuModel::Impl {
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
                            "load MTP chain residual");
                 const bool more = (j + 1 < count && pos + j + 1 < max_ctx);
-                const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, true, more, limit);
+                const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, MtpPass::Draft, more, limit);
                 if (nxt.id < 0 || nxt.id >= vocab) break;
                 if (mtp_min_p > 0.0f && nxt.prob < mtp_min_p) break;
                 drafts.push_back(nxt.id);
@@ -20561,7 +20570,7 @@ struct GpuModel::Impl {
                     check_cuda(cudaMemcpyAsync(d_mtp_h.as<float>() + ch, rows, size_t(cnt - 1) * row_bytes_f,
                                                cudaMemcpyDeviceToDevice, stream), "shift window residual rows");
                 }
-                run_mtp(tokens + sub, cnt, win_start + sub, false);
+                run_mtp_pick(tokens + sub, cnt, win_start + sub, MtpPass::Prompt);
                 check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, rows + size_t(cnt - 1) * ch, row_bytes_f,
                                            cudaMemcpyDeviceToDevice, stream), "keep window last residual");
                 if (ckpt && sub + cnt == checkpoint_at) {
@@ -20688,8 +20697,8 @@ int GpuModel::suffix_limit() const { return std::max(kMaxMtpSteps, impl_->verify
 int GpuModel::draft_steps() const { return impl_->has_mtp ? impl_->mtp_steps : 0; }
 int GpuModel::draft(int token) { return impl_->draft(token); }
 int GpuModel::draft_vocab_limit() const { return impl_->draft_vocab_limit; }
-std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab) {
-    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0);
+std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab, bool state_only) {
+    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0, state_only);
 }
 DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {
     return impl_->draft_block(token, max_draft, temperature, uniforms);
