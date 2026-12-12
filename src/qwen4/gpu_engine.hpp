@@ -8,6 +8,9 @@
 
 namespace qwen4 {
 
+struct DraftVocab;
+class DraftFifo;
+
 using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
 
 struct DraftStep {
@@ -89,6 +92,8 @@ public:
     bool has_dflash() const;
     int draft_max_tokens() const;
     int draft_steps() const;
+    const DraftVocab& draft_vocab() const;
+    int sync_draft_fifo(DraftFifo& fifo);
     int draft(int token);
     std::vector<int> draft_multi(int token, int count);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);

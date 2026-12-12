@@ -1,6 +1,7 @@
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
 #include "dflash2.cuh"
+#include "draft_vocab.hpp"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
@@ -2162,11 +2163,11 @@ __global__ void shexp_fused_gate_up_swiglu_rows_kernel(const uint8_t* __restrict
 
 template <Quant Q>
 __global__ void dequant_to_f32_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
-                                      float* __restrict__ out, int K, int N) {
+                                      float* __restrict__ out, int K, int N, const int* ids = nullptr) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     const int lane = threadIdx.x;
-    const uint8_t* src = w + size_t(row) * row_bytes;
+    const uint8_t* src = w + size_t(ids ? ids[row] : row) * row_bytes;
     float* dst = out + size_t(row) * K;
 
     if constexpr (Q == QUANT_F32) {
@@ -11173,6 +11174,10 @@ struct GpuModel::Impl {
     // LM-head shortlist proxies (opt-in 2-bit/4096 for target decode; default 1-bit/2048 lossless for MTP draft)
     HeadProxy decode_proxy;
     HeadProxy draft_proxy;
+    DraftVocab draft_vocab;
+    static constexpr int kFifoSlice = 128;
+    GpuBuf d_fifo_tmp;
+    int fifo_slot = -1;
     const HeadProxy* active_draft_proxy = nullptr;
 
     // Elastic CUDA VMM state for on-demand KV growth + dynamic expert pool resize
@@ -11529,6 +11534,23 @@ struct GpuModel::Impl {
             draft_proxy_k = std::clamp(std::atoi(v), 64, vocab);
         }
 
+        if (has_mtp) {
+            const char* file = std::getenv("TINTERO_QWEN4_DRAFT_VOCAB_FILE");
+            const char* fifo = std::getenv("TINTERO_QWEN4_DRAFT_FIFO");
+            const int capacity = DraftVocab::parse_fifo(fifo ? fifo : "");
+            if (file && *file) {
+                if (!want_draft_proxy || vocab != DraftVocab::tokens)
+                    throw std::invalid_argument("Qwen4 draft vocabulary requires the MTP draft proxy");
+                w.check_draft_tokenizer();
+                draft_vocab = DraftVocab::load(file, capacity, draft_proxy_k);
+            } else if (capacity) {
+                throw std::invalid_argument("TINTERO_QWEN4_DRAFT_FIFO requires TINTERO_QWEN4_DRAFT_VOCAB_FILE");
+            }
+        }
+        const int draft_size = static_cast<int>(draft_vocab.ids.size());
+        const int draft_capacity = draft_size + draft_vocab.fifo;
+        const size_t fifo_scratch = size_t(std::min(kFifoSlice, draft_vocab.fifo)) * width * sizeof(float);
+
         // Elastic CUDA VMM: auto ON when VMM is supported and full KV exceeds 128 MiB,
         // or when multi-slot batching / live LoRA needs a shrinkable VRAM expert cache.
         const size_t kv_max_bytes = size_t(n_attn) * kv_total_bytes_per_layer(max_ctx);
@@ -11569,7 +11591,12 @@ struct GpuModel::Impl {
             : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(4) << 20)) : 0);
         size_t proxy_reserve = 0;
         if (want_decode_proxy) proxy_reserve += HeadProxy::estimate_bytes(decode_proxy_bits, width, vocab, decode_proxy_k);
-        if (want_draft_proxy && !want_decode_proxy) proxy_reserve += HeadProxy::estimate_bytes(1, width, vocab, draft_proxy_k);
+        if (draft_size) {
+            proxy_reserve += HeadProxy::estimate_bytes(1, width, draft_capacity, draft_proxy_k)
+                           + size_t(draft_capacity + 1) * sizeof(int) + fifo_scratch;
+        } else if (want_draft_proxy && !want_decode_proxy) {
+            proxy_reserve += HeadProxy::estimate_bytes(1, width, vocab, draft_proxy_k);
+        }
         // Under elastic VMM, prefill scratch is allocated transiently and reclaimed into the expert pool
         // during decode, so we reserve only the decode baseline + proxy + spec snapshots + headroom before prepare_gpu().
         const size_t scratch = elastic_enabled
@@ -11887,12 +11914,11 @@ struct GpuModel::Impl {
         // Build LM-head proxies before init_expert_cache so expert cache budget sees exact remaining VRAM.
         auto build_proxy_for = [&](HeadProxy& proxy, const TensorView& tv, int bits, int k_cand, const char* label) {
             if (!tv.on_gpu) return;
-            proxy.init(bits, tv.width, tv.rows, k_cand, stream, [&](int r0, int rn, float* d_tmp, cudaStream_t s) {
-                dispatch_quant(tv.type, [&](auto tag) {
-                    dequant_to_f32_kernel<decltype(tag)::value><<<(rn + 3) / 4, dim3(32, 4), 0, s>>>(
-                        tv.data + size_t(r0) * tv.row_bytes, tv.row_bytes, d_tmp, tv.width, rn);
-                });
-            });
+            const bool mapped = draft_size && &proxy == &draft_proxy;
+            proxy.init(bits, tv.width, mapped ? draft_capacity : tv.rows, k_cand, stream,
+                [&](int r0, int rn, float* d_tmp, cudaStream_t s) {
+                    dequant_proxy_rows(tv, proxy.d_row_ids, r0, rn, d_tmp, s);
+                }, mapped ? draft_vocab.ids.data() : nullptr, mapped ? draft_size : 0);
             if (proxy.ready()) {
                 std::fprintf(stderr, "tintero: Qwen4 %s head proxy: %d-bit, k=%d (%.1f MiB)\n",
                              label, proxy.bits, proxy.k_cand, double(proxy.bytes) / double(size_t(1) << 20));
@@ -11901,13 +11927,22 @@ struct GpuModel::Impl {
         if (want_decode_proxy && output_w.on_gpu) {
             build_proxy_for(decode_proxy, output_w, decode_proxy_bits, decode_proxy_k, "decode");
         }
+        if (draft_size && (!mtp_output.on_gpu || mtp_output.rows != vocab))
+            throw std::runtime_error("Qwen4 draft vocabulary needs a resident MTP output with matching rows");
         if (want_draft_proxy && mtp_output.on_gpu) {
-            if (decode_proxy.ready() && mtp_output.data == output_w.data) {
+            if (!draft_size && decode_proxy.ready() && mtp_output.data == output_w.data) {
                 active_draft_proxy = &decode_proxy;
             } else {
                 build_proxy_for(draft_proxy, mtp_output, 1, draft_proxy_k, "MTP draft");
                 if (draft_proxy.ready()) active_draft_proxy = &draft_proxy;
             }
+        }
+
+        if (draft_size) {
+            if (!active_draft_proxy) throw std::runtime_error("Qwen4 draft vocabulary proxy unavailable");
+            d_fifo_tmp.alloc(fifo_scratch);
+            std::fprintf(stderr, "tintero: Qwen4 MTP draft vocabulary: %d fixed, %d FIFO, %d total rows\n",
+                         draft_size, draft_vocab.fifo, draft_capacity);
         }
 
         if (const size_t bytes = w.expert_cache_bytes()) {
@@ -18394,6 +18429,44 @@ struct GpuModel::Impl {
         return {};
     }
 
+    static void dequant_proxy_rows(const TensorView& tv, const int* ids, int start, int count,
+                                   float* tmp, cudaStream_t stream) {
+        const auto* base = ids ? tv.data : tv.data + size_t(start) * tv.row_bytes;
+        dispatch_quant(tv.type, [&](auto tag) {
+            dequant_to_f32_kernel<decltype(tag)::value><<<(count + 3) / 4, dim3(32, 4), 0, stream>>>(
+                base, tv.row_bytes, tmp, tv.width, count, ids ? ids + start : nullptr);
+        });
+    }
+
+    // Only the static screen is shared across requests. Refresh the tail on
+    // the draft stream before replay, never while capturing an MTP graph.
+    int sync_draft_fifo(DraftFifo& fifo) {
+        const int fixed = static_cast<int>(draft_vocab.ids.size());
+        int uploaded = 0;
+        int* map = draft_proxy.d_row_ids;
+        const bool changed = fifo.flush(fifo_slot != selected_slot, [&](size_t offset, const int* ids, size_t count) {
+            uploaded += static_cast<int>(count);
+            int start = fixed + static_cast<int>(offset);
+            check_cuda(cudaMemcpyAsync(map + start, ids, count * sizeof(int), cudaMemcpyHostToDevice, stream),
+                       "upload Qwen4 draft FIFO");
+            for (int left = static_cast<int>(count); left > 0; ) {
+                const int n = std::min(kFifoSlice, left);
+                dequant_proxy_rows(mtp_output, map, start, n, d_fifo_tmp.as<float>(), stream);
+                head_proxy_detail::build_proxy_kernel<1><<<dim3(width / 32, n), 32, 0, stream>>>(
+                    d_fifo_tmp.as<float>(), draft_proxy.d_codes, draft_proxy.d_scales, width, start, n);
+                start += n;
+                left -= n;
+            }
+        });
+        if (changed) {
+            const int live = fixed + static_cast<int>(fifo.size());
+            check_cuda(cudaMemcpyAsync(map + draft_proxy.vocab, &live, sizeof(int), cudaMemcpyHostToDevice, stream),
+                       "update Qwen4 draft vocabulary length");
+            fifo_slot = selected_slot;
+        }
+        return changed ? uploaded : -1;
+    }
+
     // Opt-in 2-bit/1-bit shortlist + exact rescore for single-row target decode top-20.
     void run_head_proxy_top20(const HeadProxy& proxy, const TensorView& tv, const float* d_x, CandidateRows* compact) {
         proxy.shortlist_candidates(d_x, stream);
@@ -20141,6 +20214,8 @@ int GpuModel::draft_max_tokens() const {
     return impl_->has_dflash ? impl_->df_max_n : (impl_->has_mtp ? impl_->mtp_steps : 0);
 }
 int GpuModel::draft_steps() const { return impl_->has_mtp ? impl_->mtp_steps : 0; }
+const DraftVocab& GpuModel::draft_vocab() const { return impl_->draft_vocab; }
+int GpuModel::sync_draft_fifo(DraftFifo& fifo) { return impl_->sync_draft_fifo(fifo); }
 int GpuModel::draft(int token) { return impl_->draft(token); }
 std::vector<int> GpuModel::draft_multi(int token, int count) { return impl_->draft_multi(token, count); }
 DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {

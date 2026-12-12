@@ -1,5 +1,6 @@
 #include "weights.hpp"
 #include "device_arch.cuh"
+#include "draft_vocab.hpp"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "../ik2/gguf_reader.hpp"
@@ -849,6 +850,25 @@ std::vector<int64_t> Weights::integers(const std::string& key) const {
     const bool bool_flags = array->elem == strata::MetaType::BOOL && key == "qwen4exp.attention.recurrent_layers";
     for (const auto& item : array->items) out.push_back(bool_flags ? int64_t(item.u != 0) : as_integer(item, key));
     return out;
+}
+
+void Weights::check_draft_tokenizer() const {
+    const auto& tokens = impl_->metadata("tokenizer.ggml.tokens");
+    if (impl_->metadata("tokenizer.ggml.pre").s != "qwen4" ||
+        tokens.type != strata::MetaType::ARRAY || tokens.elem != strata::MetaType::STRING ||
+        tokens.count != DraftVocab::tokens)
+        throw std::invalid_argument("draft vocabulary requires the Qwen4 tokenizer");
+    strata::MetaValue entries;
+    impl_->files[0]->get_full("tokenizer.ggml.tokens", entries);
+    // FNV-1a over the ordered token spellings, delimited by a non-UTF-8 byte.
+    // Same-size vocabularies with a different ID assignment are incompatible.
+    uint64_t hash = 14695981039346656037ULL;
+    for (const auto& entry : entries.items) {
+        for (unsigned char c : entry.s) hash = (hash ^ c) * 1099511628211ULL;
+        hash = (hash ^ 0xff) * 1099511628211ULL;
+    }
+    if (hash != 0xbd0c60744edf9fb7ULL)
+        throw std::invalid_argument("draft vocabulary token ID mapping does not match the model");
 }
 
 bool Weights::has_dflash() const {
