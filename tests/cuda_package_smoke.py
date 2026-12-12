@@ -1,4 +1,5 @@
 """Run from an extracted CUDA package with its release dependencies installed."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -40,6 +41,7 @@ def run(command, expected, env):
 
 def main(platform):
     for name in (
+        "docs/qwen4/native-iq3-xxs.json", "docs/qwen4/native-iq3-xxs-code.json",
         PRESET, "docs/qwen4/native-q4-k-m-mtp.json", "docs/qwen4/native-q4-k-m-dflash2.json",
         "docs/qwen4/native-q4-k-m-vision.json", "docs/qwen4/README.md",
         "tools/vision/CMakeLists.txt", "tools/vision/strata_vision.cpp", "tools/vision/ggml_vision_precision.py",
@@ -48,6 +50,10 @@ def main(platform):
     ):
         if not Path(name).is_file():
             raise AssertionError(f"Missing package file: {name}")
+    coding = json.loads(Path("docs/qwen4/native-iq3-xxs-code.json").read_text(encoding="utf-8"))
+    table = ROOT / coding["env"]["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]
+    if table.stat().st_size != 40960 * 4:
+        raise AssertionError(f"Invalid IQ3_XXS draft vocabulary: {table}")
     for path in ROOT.rglob("*"):
         if not path.is_file() or ".venv" in path.relative_to(ROOT).parts:
             continue

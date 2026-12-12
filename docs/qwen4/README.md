@@ -2,7 +2,7 @@
 
 ## Run a CUDA release
 
-Use a CUDA release that includes `docs/qwen4/native-q4-k-m.json`. The presets load the tokenizer and chat template from your Qwen4 GGUF. Supply the model and any optional draft weights yourself. Native Qwen4 requires CUDA. The HIP and Metal packages serve Inkling, and Qwen4's Turing support (including Tesla T4) requires a source build.
+Use the CUDA package from [Tintero v0.4.0](https://github.com/GodGMN/tintero/releases/tag/v0.4.0) or later. The presets load the tokenizer and chat template from your Qwen4 GGUF. Supply the model and any optional draft weights yourself. The prebuilt Qwen4 packages require CUDA. The HIP and Metal packages serve Inkling, and Qwen4's Turing support (including Tesla T4) requires a source build.
 
 **Linux tarball.** Extract the CUDA tarball on Ubuntu 24.04 with the CUDA 13.1 runtime libraries and an NVIDIA driver. Run these commands from the extracted directory.
 
@@ -81,7 +81,7 @@ For code completions and repeated edits on a memory-constrained GPU, try the [IQ
 ./tintero.sh --config docs/qwen4/native-iq3-xxs-code.json
 ```
 
-It keeps the 131,072-token context, sampling settings and full target vocabulary. MTP searches a [40,960-token table](../../data/qwen4-draft/README.md) plus up to 8,192 distinct out-of-table IDs from the current prompt and generated text. Start the engine in the repository root so it can resolve the table path. To restore the previous draft search, remove `TINTERO_QWEN4_DRAFT_VOCAB_FILE` and `TINTERO_QWEN4_DRAFT_FIFO` from the coding preset and set `TINTERO_QWEN4_DRAFT_VOCAB=98304`.
+It keeps the 131,072-token context, sampling settings and full target vocabulary. MTP searches a [40,960-token table](../../data/qwen4-draft/README.md) plus up to 8,192 distinct out-of-table IDs from the current prompt and generated text. Start the engine in the extracted package or repository root so it can resolve the table path. To restore the previous draft search, remove `TINTERO_QWEN4_DRAFT_VOCAB_FILE` and `TINTERO_QWEN4_DRAFT_FIFO` from the coding preset and set `TINTERO_QWEN4_DRAFT_VOCAB=98304`.
 
 On an L4 with 8,848 MiB free, the compact proxy used 18.4 MiB, down from 91.9 MiB. The engine started with 4,309 expert slots, up from 4,239. Across two runs per policy in reverse order, sampled Python and Rust rose from 119.58 to 122.45 decode tokens/s including the first and repeated requests. The six other coding cases rose from 108.23 to 109.51 tokens/s. The benchmark used MTP5, temperature 1, top-p 0.95 and top-k 20. Both policies matched the serial Q8 reference.
 

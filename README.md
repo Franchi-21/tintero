@@ -5,7 +5,7 @@
 
 Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) supporting **AMD (HIP)** and **NVIDIA (CUDA)** GPUs on Linux and native **Windows** (MSVC with CUDA, or HIP on ROCm 7.2 for `gfx1100`), and [**Apple Silicon (Metal)**](docs/METAL.md) on macOS. On **24 GB+ VRAM** cards the CUDA and HIP engines keep the full quantized model resident with FP8/FP4 KV context scaling; on **12 GB** CUDA cards the engine runs with profile-warmed VRAM expert caching and a 3-tier **VRAM -> pinned RAM -> parallel Direct-I/O disk** store. Optional zero-retraining runtime abliteration (`IK2_ABLATE_MODE=on`) is included on CUDA and HIP.
 
-Qwen4-35B-A3B has an experimental native CUDA text backend, tested on a Tesla T4 with Q4_K_M weights. [Run Qwen4](docs/qwen4/README.md).
+**Qwen4-35B-A3B** runs natively on CUDA. The Linux and Windows CUDA packages include IQ3_XXS presets for chat and coding, plus Q4_K_M presets for text chat, MTP and DFlash2. The Windows launcher is experimental. [Run Qwen4](docs/qwen4/README.md).
 
 ### Tested hardware
 
@@ -66,7 +66,7 @@ docker compose --profile cuda up --build --wait
 docker compose --profile hip up --build --wait
 ```
 
-Compose builds from this checkout. To run the prebuilt `v0.3.0` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
+Compose builds from this checkout. To run the prebuilt `v0.4.0` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
 
 On first start, Tintero exports the tokenizer from the GGUF into a Docker volume and reuses it on restart. An existing complete export in `ik2/tokenizer` takes precedence. Both the model and the existing tokenizer are mounted read-only. Compose waits for the engine to load the model before reporting the container healthy. Send the API request in step 3 when the command returns. If startup fails, use `docker compose logs cuda` or `docker compose logs hip`.
 

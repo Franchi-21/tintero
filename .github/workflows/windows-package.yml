@@ -83,7 +83,7 @@ jobs:
             ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt `
             tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py `
             tools/ik2/chat_template.jinja docs/PRESETS.md docs/INKLING2-MINI.md docs/SETTINGS.md `
-            docs/qwen4 tools/vision tools/qwen4_native_check.py tests/qwen4_native_greedy.json `
+            docs/qwen4 data/qwen4-draft tools/vision tools/qwen4_native_check.py tests/qwen4_native_greedy.json `
             docs/inkling2-mini/cuda-12gb-tiered.json `
             docs/inkling2-mini/cuda-24gb-fp4.json `
             docs/inkling2-mini/cuda-80gb.json `
