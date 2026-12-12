@@ -5098,6 +5098,39 @@ __global__ void qsa_q_norm_rope_kernel(float* __restrict__ iq, const float* __re
                          eps, threadIdx.x);
 }
 
+// A complete pool resets the running sum. Give each completed pool one warp.
+// Only the first warp touches the carry, including any tail for the next chunk.
+__global__ void qsa_pool_prefill_kernel(const float* __restrict__ raw_k, float* __restrict__ pool_sum,
+                                        const float* __restrict__ idx_k_norm, const float* __restrict__ rope_freq,
+                                        __half* __restrict__ pooled_keys, int pairs, int pool_size,
+                                        const int* positions, int pos, int M, float eps) {
+    constexpr int dim = 128;
+    const int lane = threadIdx.x;
+    const int pool = pos / pool_size + blockIdx.x;
+    const int begin = pool * pool_size;
+    const int first = max(0, begin - pos);
+    const int end = begin + pool_size - pos;
+    const float inv = 1.0f / float(pool_size);
+    __shared__ float mean[dim];
+    for (int i = lane; i < dim; i += 32) {
+        float sum = blockIdx.x == 0 ? pool_sum[i] : 0.0f;
+        for (int m = first; m < end; ++m)
+            sum += __half2float(__float2half_rn(raw_k[size_t(m) * dim + i]));
+        mean[i] = sum * inv;
+        if (blockIdx.x == 0) {
+            float tail = 0.0f;
+            for (int m = M - (pos + M) % pool_size; m < M; ++m)
+                tail += __half2float(__float2half_rn(raw_k[size_t(m) * dim + i]));
+            pool_sum[i] = tail;
+        }
+    }
+    __syncwarp();
+    apply_norm_rope_warp(mean, idx_k_norm, rope_freq, dim, pairs, begin, positions, eps, lane);
+    __syncwarp();
+    for (int i = lane; i < dim; i += 32)
+        pooled_keys[size_t(pool) * dim + i] = __float2half_rn(mean[i]);
+}
+
 // The pooled index keys of a prefill chunk. Sums carry across tokens, so one warp walks the chunk.
 __global__ void qsa_pool_update_chunk_kernel(const float* __restrict__ raw_k, float* __restrict__ pool_sum,
                                              const float* __restrict__ idx_k_norm, const float* __restrict__ rope_freq,
@@ -14211,11 +14244,18 @@ struct GpuModel::Impl {
             launch_qsa_small_m(L, M, start_pos_host, graph_mode, selected_stride,
                                sel_buf, vis_buf, usesel_buf, pscores_buf, stream, false);
         } else {
-            qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
-                d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-                L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), M, eps,
-                snap_verifying(M) ? L.d_pool_sum_first.as<float>() : nullptr);
             const int pools = (start_pos_host + M) / L.pool_size;
+            const int completed = pools - start_pos_host / L.pool_size;
+            if (is_sm89() && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
+                qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
+                    d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
+                    L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);
+            } else {
+                qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
+                    d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
+                    L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), M, eps,
+                    snap_verifying(M) ? L.d_pool_sum_first.as<float>() : nullptr);
+            }
             if (pools > L.top_pools) {
                 dense_linear(L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M);
                 qsa_q_norm_rope_kernel<<<dim3(L.index_heads, M), 32, 0, stream>>>(
