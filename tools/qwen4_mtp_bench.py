@@ -11,9 +11,10 @@ import subprocess
 import sys
 
 
-def generate(proc, prompt, length, sampled, seed, prefix=False):
+def generate(proc, prompt, length, sampled, seed, prefix=False, stop_tokens=()):
     sampling = "temperature=1 top_k=20 top_p=0.95" if sampled else "temperature=0"
-    proc.stdin.write(f"GEN {length} {sampling} seed={seed} {prompt}\n")
+    stops = "".join(f" stop_token={token}" for token in stop_tokens)
+    proc.stdin.write(f"GEN {length} {sampling} seed={seed}{stops} {prompt}\n")
     proc.stdin.flush()
     tokens = []
     for line in proc.stdout:
@@ -81,7 +82,7 @@ def run(args, prompts, steps, threshold, reference):
                 raise RuntimeError(f"requested {suffix_cap} suffix proposals, engine supports {limit}")
             for rep in range(args.repeat):
                 for name, prompt in prompts.items():
-                    result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix)
+                    result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix, args.stop_token)
                     if not result["tokens"] or (not steps and result["offered"]):
                         raise RuntimeError("invalid generation or unexpected drafts in the reference")
                     if steps and result["generated"] > 2 and not result["offered"]:
@@ -89,7 +90,8 @@ def run(args, prompts, steps, threshold, reference):
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
-                                          serial_verify=args.serial_verify, sampled=args.sampled, seed=args.seed,
+                                          stop_tokens=args.stop_token, serial_verify=args.serial_verify,
+                                          sampled=args.sampled, seed=args.seed,
                                           suffix_first=args.suffix_first, suffix_after=args.suffix_after,
                                           suffix_cap=suffix_cap if args.suffix_first else None,
                                           suffix_limit=limit if mode == "mtp" and args.suffix_first else None,
@@ -249,6 +251,8 @@ def main():
     parser.add_argument("--context", type=int, default=131072)
     parser.add_argument("--sampled", action="store_true", help="use the IQ3_XXS preset sampling parameters")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--stop-token", type=int, action="append", default=[],
+                        help="additional stop token ID for both reference and drafts (repeatable)")
     suffix = parser.add_mutually_exclusive_group()
     suffix.add_argument("--suffix-after", action="store_true", help="extend one MTP proposal with up to two suffix tokens")
     suffix.add_argument("--suffix-first", action="store_true", help="try suffix matches before chaining MTP")
@@ -261,6 +265,8 @@ def main():
     parser.add_argument("--serial-verify", action="store_true",
                         help="advance one token at a time using the multi-row verification arithmetic")
     args = parser.parse_args()
+    if any(token < 0 for token in args.stop_token):
+        parser.error("stop token IDs must be nonnegative")
     if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None:
         parser.error("provide a prompt file, --code-suite, --edit-tokens or --agent-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:

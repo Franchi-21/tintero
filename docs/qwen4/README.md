@@ -230,6 +230,8 @@ On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verificatio
 
 Use `--code-suite` to run four source completions (Python, Rust, TypeScript and C++) followed by two chat requests (Go and Python). The chat prompts use the GGUF template with thinking enabled. The benchmark checks token agreement and reports timings. It does not execute generated code or score task completion.
 
+The native benchmark stops at the engine's EOS by default. To include other turn boundaries, pass `--stop-token ID` once per additional token. For example, `--stop-token 248044` adds `<|endoftext|>` for the ISTA IQ3_XXS tokenizer. The reference and speculative runs both count the stop token. Compare the same stop settings and check `generated` and `finish` before comparing rates.
+
 ```sh
 python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --code-suite --length 256 --repeat 2
 ```
