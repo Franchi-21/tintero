@@ -1540,11 +1540,11 @@ int main(int argc, char** argv) {
     }
     if (serve && !draft_path.empty() && getenv("IK2_BLOCK") && !atoi(getenv("IK2_BLOCK")))
         die("--serve with --draft requires block verification");
-    if (n_gpu != 1) die("HIP supports one RDNA 3 or 3.5 device");
+    if (n_gpu != 1) die("HIP supports one Wave32 RDNA device");
     g_flash = getenv("IK2_FLASH") && std::atoi(getenv("IK2_FLASH"));
     cudaDeviceProp hip_props{};
     CU(cudaGetDeviceProperties(&hip_props, 0));
-    std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "RDNA3 WMMA" : "hipBLAS");
+    std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "Wave32 WMMA" : "hipBLAS");
 #else
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
 #endif
@@ -3023,7 +3023,6 @@ int main(int argc, char** argv) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;
             int n = 0;
-#ifndef STRATA_USE_HIP
             bool use_fast_load = false;
             constexpr size_t kStageBytes = 64ULL << 20;
             uint8_t* stage[2] = {};
@@ -3032,7 +3031,15 @@ int main(int argc, char** argv) {
             int stage_idx = 0;
             const int pack_threads = std::max(1, std::min(threads > 0 ? threads : 8, 12));
             const char* fast_load = getenv("IK2_FAST_LOAD");
-            if (host_mmap && EC.tp < 0 && (!fast_load || atoi(fast_load) != 0)) {
+#ifdef STRATA_USE_HIP
+            // Opt in on low-RAM hosts to avoid DMA directly from file-backed pages.
+            const std::string arch(hip_props.gcnArchName);
+            const bool stage_mmap = fast_load && atoi(fast_load) != 0 &&
+                                    (arch.starts_with("gfx1200") || arch.starts_with("gfx1201"));
+#else
+            const bool stage_mmap = !fast_load || atoi(fast_load) != 0;
+#endif
+            if (host_mmap && EC.tp < 0 && stage_mmap) {
                 if (cudaHostAlloc(&stage[0], kStageBytes, cudaHostAllocDefault) == cudaSuccess &&
                     cudaHostAlloc(&stage[1], kStageBytes, cudaHostAllocDefault) == cudaSuccess) {
                     CU(cudaEventCreateWithFlags(&stage_done[0], cudaEventDisableTiming));
@@ -3040,7 +3047,7 @@ int main(int argc, char** argv) {
                     use_fast_load = true;
                 } else {
                     (void)cudaGetLastError();
-                    if (stage[0]) cudaFreeHost(stage[0]);
+                    if (stage[0]) (void)cudaFreeHost(stage[0]);
                     stage[0] = stage[1] = nullptr;
                 }
             }
@@ -3112,12 +3119,6 @@ int main(int argc, char** argv) {
                 CU(cudaFreeHost(stage[0]));
                 CU(cudaFreeHost(stage[1]));
             }
-#else
-            for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e)
-                    if (!EC.has(l, e)) EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true), ++n;
-            CU(cudaStreamSynchronize(g_cs));
-#endif
             ++EC.tick;
             for (int l = 0; l < c.n_layer; ++l) {
                 Layer& Ly = M.L[l];
