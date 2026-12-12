@@ -293,6 +293,10 @@ Check `edit_file_present` alongside speed for synthetic edits. It reports whethe
 python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --edit-line-prefix --length 512 --suffix-first
 ```
 
+With suffix-first enabled, `TINTERO_QWEN4_SUFFIX_EDIT=1` lets the drafter learn the most recent single-token substitution during a request. It looks for seven matching tokens before the edit and three after it in the prompt. Subsequent copies can propose the replacement. The target model still verifies each proposal. Unset the variable or set it to `0` to restore ordinary suffix matching.
+
+On an L4 starting with 8,848 MiB free, the sampled 32K tool chat with cached prefix rose from 94.67 to 99.42 decode tokens/s at the default cap of seven. The first request rose from 85.03 to 85.91. The 8K line-aligned completion with cached prefix rose from 88.71 to 97.28. These runs used seeds 42 and 73, a 512-token limit, and `--stop-token 248044`. The chat ended after 366 or 466 tokens. Both completions reached the limit. The chat test reversed process order on a second pass, while the completion test ran once per setting. All 36 speculative outputs across caps 7 and 15 matched serial Q8 verification and contained the complete revised file.
+
 For edits that copy most of the input, try `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=14` to allow up to 15 proposals. Restore `6` for the IQ3_XXS preset. This option requires a single text request on SM 8.9 with fast MTP verification and suffix snapshots enabled. MTP still chains at most seven steps. Wider verification uses two groups of at most eight rows for dense projections. Each group has at least two rows so it uses multi-row arithmetic. The engine reserves more rollback storage at startup, which can reduce expert cache capacity even when no suffix matches.
 
 ```sh

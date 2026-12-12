@@ -67,7 +67,41 @@ class SuffixDraft {
         return h;
     }
 
+    int source_end_ = 0, replace_from_ = -1, replace_to_ = -1;
+    int resume_ = -1, resume_at_ = -1;
+
+    // Learn only from emitted tokens. A one-token edit must be surrounded
+    // by seven matching tokens before it and three matching tokens after.
+    void learn_edit(int i) {
+        const int change = i - 3;
+        if (change < source_end_ || change < 7) return;
+        auto it = head_.find(key4(tokens_[change - 4], tokens_[change - 3], tokens_[change - 2], tokens_[change - 1]));
+        if (it == head_.end()) return;
+        int probes = 0;
+        for (int j = it->second; j >= 6 && probes < 16; j = previous_[j], ++probes) {
+            if (j + 4 >= source_end_) continue;
+            if (!std::equal(tokens_.begin() + change - 7, tokens_.begin() + change, tokens_.begin() + j - 6)) continue;
+            if (tokens_[j + 1] == tokens_[change]) return;
+            if (!std::equal(tokens_.begin() + change + 1, tokens_.begin() + i + 1, tokens_.begin() + j + 2)) continue;
+            replace_from_ = tokens_[j + 1];
+            replace_to_ = tokens_[change];
+            resume_ = j + 5;
+            resume_at_ = i + 1;
+            return;
+        }
+    }
+
+    int copy_edit(int first, int* dest, int room) const {
+        for (int k = 0; k < room; ++k) {
+            const int id = tokens_[first + k];
+            dest[k] = id == replace_from_ ? replace_to_ : id;
+        }
+        return room;
+    }
+
   public:
+    void enable_edit_tracking() { source_end_ = static_cast<int>(tokens_.size()); }
+
     void reserve(size_t n) {
         tokens_.reserve(n);
         previous_.reserve(n);
@@ -79,6 +113,7 @@ class SuffixDraft {
         tokens_.push_back(token);
         previous_.push_back(-1);
         if (i < 3) return;
+        if (source_end_) learn_edit(i);
         auto [it, inserted] = head_.try_emplace(key4(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], token), i);
         if (!inserted) {
             previous_[i] = it->second;
@@ -112,6 +147,10 @@ class SuffixDraft {
     int propose_direct(int* dest, int room, int min_match) const {
         const int n = static_cast<int>(tokens_.size());
         if (n < 4 || room <= 0 || min_match < 4) return 0;
+        const int offset = n - resume_at_;
+        if (resume_ >= 0 && offset >= 0 && offset < min_match - 3 && resume_ + offset + room <= source_end_ &&
+            std::equal(tokens_.begin() + resume_at_, tokens_.end(), tokens_.begin() + resume_))
+            return copy_edit(resume_ + offset, dest, room);
         auto it = head_.find(key4(tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]));
         if (it == head_.end()) return 0;
         int best = 0, pos = -1, probes = 0;
@@ -127,6 +166,7 @@ class SuffixDraft {
             if (best >= 24) break;
         }
         if (pos < 0) return 0;
+        if (replace_from_ >= 0 && pos + room < source_end_) return copy_edit(pos + 1, dest, room);
         std::copy_n(tokens_.begin() + pos + 1, room, dest);
         return room;
     }
@@ -615,6 +655,7 @@ struct Session {
         if (use_suffix) {
             suffix.reserve(req.prompt.size() + static_cast<size_t>(std::max(0, req.limit)));
             for (int tok : req.prompt) suffix.append(tok);
+            if (suffix_first && env_flag("TINTERO_QWEN4_SUFFIX_EDIT")) suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
