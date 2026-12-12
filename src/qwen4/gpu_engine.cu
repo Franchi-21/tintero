@@ -12701,13 +12701,19 @@ struct GpuModel::Impl {
         alloc_activation_scratch(M);
     }
 
+    bool fuse_window_residual(int W) const {
+        return is_sm89() && elastic_enabled && width == 2048 && W <= kDefaultPrefillWindow &&
+               W > prefill_chunk && !has_dflash && cache.total_rows > 0;
+    }
+
     void enter_prefill_mode(int W, int M) {
         if (M <= kMaxVerifyTokens) return;
         const size_t need_win = (W > prefill_chunk && !has_dflash)
             ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + (size_t(384) << 20)) : 0;
         const size_t need_act = (alloc_scratch_M < M)
             ? size_t(M) * (size_t(380) << 10) + lora_scratch_bytes(M) : 0;
-        const size_t need_extra = need_win + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
+        const size_t updates = fuse_window_residual(W) ? size_t(W) * (width + streams) * sizeof(float) : 0;
+        const size_t need_extra = need_win + updates + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -18127,11 +18133,41 @@ struct GpuModel::Impl {
         return pf.all_resident;
     }
 
+    // A window changes layers before returning to the same token slice. Keep each slice's
+    // pending scatter and block output together so the next mixer can consume them in RMSNorm.
+    struct WindowSlice {
+        Impl& model;
+        void* residual;
+        void* block;
+        void* scatter;
+        size_t residual_bytes;
+
+        WindowSlice(Impl& m, int offset, int count, bool fused, bool pending)
+            : model(m), residual(m.d_residual.ptr), block(m.d_block_out.ptr),
+              scatter(m.d_scatter.ptr), residual_bytes(m.d_residual.bytes) {
+            const size_t ch = size_t(m.width) * m.streams;
+            m.d_residual.ptr = m.d_win_res.as<float>() + offset * ch;
+            m.d_residual.bytes = count * ch * sizeof(float);
+            if (fused) {
+                m.d_block_out.ptr = m.d_win_block_out.as<float>() + size_t(offset) * m.width;
+                m.d_scatter.ptr = m.d_win_scatter.as<float>() + size_t(offset) * m.streams;
+                m.combine_pending = pending;
+            }
+        }
+        ~WindowSlice() {
+            model.d_residual.ptr = residual;
+            model.d_residual.bytes = residual_bytes;
+            model.d_block_out.ptr = block;
+            model.d_scatter.ptr = scatter;
+            model.combine_pending = false;
+        }
+    };
+
     // Window-wide batched Phase 2 MoE: runs mixer + router + shared expert in subchunks into
     // compact window buffers, then buckets all BM tokens (up to 4096 -> ~128 tok/expert) so all
     // Tensor Core warps saturate with 4x fewer VRAM expert weight reads, slicing experts in groups
     // of 64 to keep scratch VRAM bounded.
-    bool run_moe_window_batched(GpuLayer& L, float* win_res_base, int bm_off, int BM, int sub_chunk) {
+    bool run_moe_window_batched(GpuLayer& L, int bm_off, int BM, int sub_chunk, bool fused, bool defer) {
         if (env_flag("TINTERO_QWEN4_NO_WIN_MOE")) return false;
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
@@ -18154,7 +18190,6 @@ struct GpuModel::Impl {
         const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
 
         const int ch = streams * width;
-        const size_t row_bytes_f = size_t(ch) * sizeof(float);
         const size_t bm_pairs = size_t(BM) * k_used;
         if (gate_i8) {
             d_win_hidden_q8.alloc(size_t(BM) * width * sizeof(int8_t));
@@ -18172,20 +18207,13 @@ struct GpuModel::Impl {
         d_win_bucket_w.alloc(bm_pairs * sizeof(float));
         d_win_bucket_pos.alloc(bm_pairs * sizeof(int));
 
-        struct ScopedBufAlias {
-            GpuBuf& buf;
-            void* orig_ptr;
-            size_t orig_bytes;
-            explicit ScopedBufAlias(GpuBuf& b) : buf(b), orig_ptr(b.ptr), orig_bytes(b.bytes) {}
-            void set(void* p, size_t n) { buf.ptr = p; buf.bytes = n; }
-            ~ScopedBufAlias() { buf.ptr = orig_ptr; buf.bytes = orig_bytes; }
-        };
-
+        const size_t offset = fused ? bm_off : 0;
+        float* block_out = d_win_block_out.as<float>() + offset * width;
+        float* scatter = d_win_scatter.as<float>() + offset * streams;
         {
-            ScopedBufAlias res_alias(d_residual);
             for (int sub = 0; sub < BM; sub += sub_chunk) {
                 const int cnt = std::min(sub_chunk, BM - sub);
-                res_alias.set(win_res_base + size_t(bm_off + sub) * ch, size_t(cnt) * row_bytes_f);
+                WindowSlice slice(*this, bm_off + sub, cnt, fused, true);
                 run_mixer_read(L.ffn_mixer, cnt);
                 tick(kMixer, BM);
 
@@ -18201,9 +18229,11 @@ struct GpuModel::Impl {
                                          d_win_hidden_half.as<__half>() + size_t(sub) * width,
                                          size_t(cnt) * width, stream);
                 }
-                check_cuda(cudaMemcpyAsync(d_win_scatter.as<float>() + size_t(sub) * streams,
-                                           d_scatter.ptr, size_t(cnt) * streams * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream), "save win scatter");
+                if (!fused) {
+                    check_cuda(cudaMemcpyAsync(scatter + size_t(sub) * streams, d_scatter.ptr,
+                                               size_t(cnt) * streams * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream), "save win scatter");
+                }
 
                 dense_linear(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>(), cnt);
                 moe_route_topk_batch_kernel<<<cnt, 256, 0, stream>>>(
@@ -18351,12 +18381,12 @@ struct GpuModel::Impl {
                 moe_sum_slots_kernel<<<(acc_total + 255) / 256, 256, 0, stream>>>(
                     d_moe_slot_out.as<float>(), d_win_bucket_pos.as<int>(),
                     d_win_exp_w.as<float>(), d_win_shexp_out.as<float>(), d_win_shexp_logit.as<float>(),
-                    d_win_block_out.as<float>(), width, k_used, BM);
+                    block_out, width, k_used, BM);
             } else {
                 moe_accum_slice_kernel<<<(acc_total + 255) / 256, 256, 0, stream>>>(
                     d_moe_slot_out.as<float>(), d_win_exp_ids.as<int>(), d_win_bucket_pos.as<int>(),
                     d_win_exp_w.as<float>(), d_win_shexp_out.as<float>(), d_win_shexp_logit.as<float>(),
-                    d_win_block_out.as<float>(), width, k_used, BM, e0, e1, slot_base,
+                    block_out, width, k_used, BM, e0, e1, slot_base,
                     e0 == 0, e1 == n_experts);
             }
         }
@@ -18387,11 +18417,13 @@ struct GpuModel::Impl {
         if (ablate && L.id >= ablate_begin && L.id < ablate_end) {
             const float* directions = d_ablate_directions.as<float>() +
                                       size_t(L.id) * BlockProjection::rank * BlockProjection::width;
-            project_block_kernel<<<BM, 256, 0, stream>>>(d_win_block_out.as<float>(), directions, ablate_scale);
+            project_block_kernel<<<BM, 256, 0, stream>>>(block_out, directions, ablate_scale);
         }
-        const int tot = BM * ch;
-        hc_combine_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
-            win_res_base + size_t(bm_off) * ch, d_win_block_out.as<float>(), d_win_scatter.as<float>(), width, streams, BM);
+        if (!defer) {
+            const int tot = BM * ch;
+            hc_combine_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
+                d_win_res.as<float>() + size_t(bm_off) * ch, block_out, scatter, width, streams, BM);
+        }
         tick(kCombine, BM);
         return true;
     }
@@ -20086,14 +20118,11 @@ struct GpuModel::Impl {
             profiled_tokens[1] += W;
         }
 
-        struct ScopedResAlias {
-            GpuBuf& buf;
-            void* orig_ptr;
-            size_t orig_bytes;
-            explicit ScopedResAlias(GpuBuf& b) : buf(b), orig_ptr(b.ptr), orig_bytes(b.bytes) {}
-            void set(void* p, size_t n) { buf.ptr = p; buf.bytes = n; }
-            ~ScopedResAlias() { buf.ptr = orig_ptr; buf.bytes = orig_bytes; }
-        };
+        const bool fused = fuse_window_residual(W);
+        if (fused) {
+            d_win_block_out.alloc(size_t(W) * width * sizeof(float));
+            d_win_scatter.alloc(size_t(W) * streams * sizeof(float));
+        }
         struct ScopedPrefetchFlag {
             bool& flag;
             explicit ScopedPrefetchFlag(bool& f) : flag(f) {}
@@ -20117,19 +20146,18 @@ struct GpuModel::Impl {
 
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
+            // PLE and the final head read the residual directly.
+            const bool defer = fused && i + 1 < n_layers && !layers[i + 1].has_ple;
             WindowLayerPrefetch pf = begin_prefetch_layer_experts_for_window(L, W);
             ScopedPrefetchRollback pf_rollback{this, pf};
             // Phase 1: PLE + Attention/Recurrent in causal subchunk order across the window.
             // Operates directly in-place on d_win_res (zero D2D copies), overlapped with layer i expert DMA.
             win_f16_cache.clear_keys();
             {
-                ScopedResAlias res_alias(d_residual);
                 for (int sub = 0; sub < W; sub += M) {
                     const int cnt = std::min(M, W - sub);
                     const int sub_pos = win_start + sub;
-                    const size_t sub_bytes = size_t(cnt) * row_bytes_f;
-                    float* win_slice = d_win_res.as<float>() + size_t(sub) * ch;
-                    res_alias.set(win_slice, sub_bytes);
+                    WindowSlice slice(*this, sub, cnt, fused, i > 0 && !L.has_ple);
                     check_cuda(cudaMemcpyAsync(d_pos.ptr, &sub_pos, sizeof(int),
                                                cudaMemcpyHostToDevice, stream), "upload sub_pos");
                     if (L.has_ple) {
@@ -20143,7 +20171,7 @@ struct GpuModel::Impl {
                     if (L.is_recurrent) { run_recurrent(L, cnt, sub_pos); tick(kRecurrent, W); }
                     else { run_attention(L, cnt, sub_pos, false); tick(kAttention, W); }
                     run_combine(L.id, cnt);
-                    flush_combine(cnt);
+                    if (!fused) flush_combine(cnt);
                     tick(kCombine, W);
                     if (ckpt && sub + cnt == checkpoint_at) {
                         if (L.has_ple && d_ple_prev.bytes) {
@@ -20177,7 +20205,7 @@ struct GpuModel::Impl {
             if ((layer_prefetched || !L.slot_of()) && M >= 32 && w_full >= 2 * M && bm_step >= 2 * M) {
                 for (int bm_off = 0; bm_off < w_full; bm_off += bm_step) {
                     const int bm = std::min(bm_step, w_full - bm_off);
-                    if (!run_moe_window_batched(L, d_win_res.as<float>(), bm_off, bm, M)) {
+                    if (!run_moe_window_batched(L, bm_off, bm, M, fused, defer)) {
                         sub_rem = bm_off;
                         break;
                     }
@@ -20185,17 +20213,15 @@ struct GpuModel::Impl {
                 }
             }
             if (sub_rem < W) {
-                ScopedResAlias res_alias(d_residual);
                 for (int sub = sub_rem; sub < W; sub += M) {
                     const int cnt = std::min(M, W - sub);
-                    const size_t sub_bytes = size_t(cnt) * row_bytes_f;
-                    res_alias.set(d_win_res.as<float>() + size_t(sub) * ch, sub_bytes);
+                    WindowSlice slice(*this, sub, cnt, fused, true);
                     run_mixer_read(L.ffn_mixer, cnt);
                     tick(kMixer, W);
                     run_moe(L, cnt);
                     tick(kMoe, W);
                     run_combine(L.id, cnt);
-                    flush_combine(cnt);
+                    if (!defer) flush_combine(cnt);
                     tick(kCombine, W);
                 }
             }

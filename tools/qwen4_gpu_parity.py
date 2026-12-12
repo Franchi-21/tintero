@@ -1021,7 +1021,7 @@ def test_verify_decode_math(engine, model, tmp, draft, label):
     return ok
 
 
-def test_mtp_window(engine, model, tmp, chunk, draft):
+def test_mtp_window(engine, model, tmp, chunk, draft, settings=None):
     """With the experts in the cache, the prompt is read a layer at a time over a window of
     chunks and the MTP block reads the window last. Logits, tokens and every MTP proposal must
     match a prompt read chunk by chunk, cold and from both checkpoints."""
@@ -1031,6 +1031,7 @@ def test_mtp_window(engine, model, tmp, chunk, draft):
     lines = [request_line(p) for p in prompts]
     env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", "TINTERO_QWEN4_PREFILL_CHUNK": str(c),
            "TINTERO_QWEN4_DRAFT_TRACE": "1", "TINTERO_QWEN4_MTP_STEPS": "2"}
+    env.update(settings or {})
     ok = True
     for prefix in ("0", "1"):
         _, chunked = serve_requests(engine, model, lines, tmp,
@@ -1525,6 +1526,8 @@ def main():
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--window-residual", action="store_true",
+                        help="check 2048-wide elastic prefill windows against chunked prefill")
     parser.add_argument("--projection", action="store_true", help="check request projection with fixture directions")
     parser.add_argument("--ple-model", type=Path,
                         help="stock Qwen4 UD-Q4_K_XL GGUF for the host PLE mapping and fallback check")
@@ -1534,6 +1537,10 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.window_residual:
+            model, _, draft = build_mini_qwen4(tmp, width=2048)
+            settings = {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "32"}
+            sys.exit(0 if test_mtp_window(engine, model, tmp, 40, draft, settings) else 1)
         if args.projection:
             sys.exit(0 if test_projection(engine, tmp, args.vision_model) else 1)
         if args.expert_gate_model:

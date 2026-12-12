@@ -118,6 +118,10 @@ In a separate A–B–B–A run on an L4 with the same memory limit and prompts,
 
 For sparse attention with 256 channels per head and Q8 KV, SM89 warps now stage their own K and V tiles. Each warp loads the transposed values directly into tensor-core registers. On another L4 run with the same setup, the sparse kernel took 369 ms instead of 498 ms in an 8K profile. Unprofiled A–B–B–A median prefill rose from 2,598 to 2,743 tokens/s (+5.6%, c78cdb32 versus bb8107bc). The first and second reads both improved in each pair.
 
+For 2,048-wide models with elastic expert caching on SM89, windows up to 8,192 tokens keep the block outputs and scatter weights for each token until the next mixer. RMSNorm applies the pending residual update while reading the same values. Layers that need the residual for PLE and the final output still receive it before they run.
+
+On one L4 with 10,600 MiB free, Q8 KV and 1,024-token chunks, the median 8K prefill rate rose from 2,742 to 2,801 tokens/s (+2.16%). Eight processes ran in ABBA then BAAB order after warming the model files. Each read the same prompt three times with prefix reuse disabled and generated 32 tokens. The last two reads per process gave 2,751 and 2,812 tokens/s (+2.23%). A separate Nsight comparison measured 408 versus 12 standalone residual updates and 322 versus 231 ms for updates and normalization together. First-token logits matched byte for byte and all 32 generated IDs agreed at both 8,192 and 131,040 input tokens.
+
 ### Q5_K and Q6_K layers in the mixed IQ3_XXS checkpoint
 
 The dense projections use several weight types even when the file is labeled IQ3_XXS. The multi-token path now unpacks pairs of Q5_K scales together and decodes four signed Q6_K values with one packed subtraction. A second paired run isolated these changes and the switch to four rows per thread block. It used the same L4 setup, prompts and generation settings as the decode comparison above. The two runs have separate baselines.
