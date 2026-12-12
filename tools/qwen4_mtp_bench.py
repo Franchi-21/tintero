@@ -4,6 +4,7 @@ Pass one comma-separated token ID file per prompt. Each configuration uses a
 fresh native process. The first run of each prompt is included in the output.
 """
 import argparse
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -47,7 +48,7 @@ def first_mismatch(reference, tokens):
     return None
 
 
-def run(args, prompts, steps, threshold, reference):
+def run(args, prompts, steps, threshold, reference, edit_checks=None):
     env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
@@ -89,6 +90,9 @@ def run(args, prompts, steps, threshold, reference):
                         raise RuntimeError("no drafts offered")
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
+                    if edit_checks and name in edit_checks:
+                        tokenizer, prefix = edit_checks[name]
+                        result.update(edit_metrics(tokenizer.decode(result["tokens"]), prefix))
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
                                           stop_tokens=args.stop_token, serial_verify=args.serial_verify,
                                           sampled=args.sampled, seed=args.seed,
@@ -146,12 +150,31 @@ def report(inputs, threshold, output):
 """
 
 
-def code_prompts(model):
-    """Four source continuations and two coding requests using the model's chat template."""
+def edit_metrics(text, prefix):
+    """Check the requested file independently of token parity or a length cutoff."""
+    expected = EDIT_SOURCE.replace("threshold", "cutoff").rstrip("\n")
+    if prefix is None:
+        # The chat template opens thinking before the first sampled token.
+        _, _, answer = text.partition("</think>")
+    else:
+        answer = prefix + text
+    lines = answer.removesuffix("<|im_end|>").splitlines()
+    target = expected.splitlines()
+    found = any(lines[i:i + len(target)] == target for i, line in enumerate(lines) if line == target[0])
+    return {"edit_file_present": found}
+
+
+@lru_cache(maxsize=1)
+def bench_frontend(model):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from serve.server import gguf_frontend
 
-    tokenizer, template = gguf_frontend(model)
+    return gguf_frontend(model)
+
+
+def code_prompts(model):
+    """Four source continuations and two coding requests using the model's chat template."""
+    tokenizer, template = bench_frontend(model)
 
     def chat(text):
         prompt = template.render([{"role": "user", "content": text}], enable_thinking=True)
@@ -182,10 +205,7 @@ def code_prompts(model):
 
 def agent_prompt(model, length):
     """Render a coding turn with a tool result, test logs and a file to edit."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from serve.server import gguf_frontend
-
-    tokenizer, template = gguf_frontend(model)
+    tokenizer, template = bench_frontend(model)
     command = {"name": "inspect_project", "arguments": {"path": "report.py"}}
     tools = [{"type": "function", "function": {
         "name": command["name"], "description": "Read a source file and the latest test log.",
@@ -217,16 +237,13 @@ def agent_prompt(model, length):
     return head + logs[:room] + tail
 
 
-def edit_prompt(model, length):
+def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80]):
     """Build an exact-length source-editing prompt from the model's own tokenizer."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from serve.server import gguf_frontend
-
-    tokenizer, _ = gguf_frontend(model)
+    tokenizer, _ = bench_frontend(model)
     edit = tokenizer.encode(
         "Original Python source:\n\n" + EDIT_SOURCE +
         "\nRevised Python source (rename threshold to cutoff everywhere, preserving all other code):\n\n" +
-        EDIT_SOURCE[:80])
+        prefix)
     if length < len(edit):
         raise ValueError(f"--edit-tokens must be at least {len(edit)} for this tokenizer")
     context = []
@@ -262,6 +279,8 @@ def main():
     parser.add_argument("--code-suite", action="store_true", help="include four code completions and two coding chats")
     parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
     parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
+    parser.add_argument("--edit-line-prefix", action="store_true",
+                        help="end the edit prompt before the first function instead of inside its name")
     parser.add_argument("--serial-verify", action="store_true",
                         help="advance one token at a time using the multi-row verification arithmetic")
     args = parser.parse_args()
@@ -269,6 +288,8 @@ def main():
         parser.error("stop token IDs must be nonnegative")
     if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None:
         parser.error("provide a prompt file, --code-suite, --edit-tokens or --agent-tokens")
+    if args.edit_line_prefix and args.edit_tokens is None:
+        parser.error("--edit-line-prefix requires --edit-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
         parser.error("edit prompt and output must fit the context")
     if args.suffix_cap is not None and not args.suffix_first:
@@ -288,12 +309,16 @@ def main():
             if len(ids) + args.length > args.context:
                 parser.error(f"code prompt {name} and output must fit the context")
             prompts[f"code-{name}"] = ",".join(map(str, ids))
+    edit_checks = {}
     if args.edit_tokens is not None:
+        prefix = EDIT_SOURCE.partition("def summarize")[0] if args.edit_line_prefix else EDIT_SOURCE[:80]
         try:
-            ids = edit_prompt(args.model, args.edit_tokens)
+            ids = edit_prompt(args.model, args.edit_tokens, prefix=prefix)
         except ValueError as exc:
             parser.error(str(exc))
-        prompts[f"python-edit-{len(ids)}"] = ",".join(map(str, ids))
+        name = f"python-edit-{'line-' if args.edit_line_prefix else ''}{len(ids)}"
+        edit_checks[name] = (bench_frontend(args.model)[0], prefix)
+        prompts[name] = ",".join(map(str, ids))
     if args.agent_tokens is not None:
         if not 0 < args.agent_tokens <= args.context - args.length:
             parser.error("agent prompt and output must fit the context")
@@ -301,12 +326,13 @@ def main():
             ids = agent_prompt(args.model, args.agent_tokens)
         except ValueError as exc:
             parser.error(str(exc))
+        edit_checks[f"agent-edit-{len(ids)}"] = (bench_frontend(args.model)[0], None)
         prompts[f"agent-edit-{len(ids)}"] = ",".join(map(str, ids))
     reference = {}
-    ok = run(args, prompts, 0, 0, reference)
+    ok = run(args, prompts, 0, 0, reference, edit_checks)
     for steps in args.steps:
         for threshold in args.min_p:
-            ok &= run(args, prompts, steps, threshold, reference)
+            ok &= run(args, prompts, steps, threshold, reference, edit_checks)
     return 0 if ok else 1
 
 

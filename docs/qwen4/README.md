@@ -287,6 +287,12 @@ The IQ3_XXS preset enables `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUF
 
 In an ABBA comparison on an L4 with 10,600 MiB free, the sampled 8K Python edit rose from 152 to 179 decode tokens/s on a repeated prompt. After changing one token in the last block, the engine reused 7,168 tokens and decode rose from 141 to 173 tokens/s. Total latency for that request fell from 1.75 to 1.59 seconds. Short Python and Rust completions changed by less than 1%. The comparison used 128 output tokens, seed 42, Q8 verification and the previous suffix policy as the control.
 
+Check `edit_file_present` alongside speed for synthetic edits. It reports whether the complete renamed file appears with the expected lines, after thinking for chats. A length cutoff can leave the file incomplete even when all tokens match the reference. The original 8K completion uses an 80-character prefix ending in `def su`. Use `--edit-line-prefix` to end before the first function instead. Keep the two workloads separate when comparing timings.
+
+```sh
+python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --edit-line-prefix --length 512 --suffix-first
+```
+
 For edits that copy most of the input, try `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=14` to allow up to 15 proposals. Restore `6` for the IQ3_XXS preset. This option requires a single text request on SM 8.9 with fast MTP verification and suffix snapshots enabled. MTP still chains at most seven steps. Wider verification uses two groups of at most eight rows for dense projections. Each group has at least two rows so it uses multi-row arithmetic. The engine reserves more rollback storage at startup, which can reduce expert cache capacity even when no suffix matches.
 
 ```sh
