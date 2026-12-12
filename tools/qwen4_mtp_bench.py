@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 
-def generate(proc, prompt, length, sampled, seed):
+def generate(proc, prompt, length, sampled, seed, prefix=False):
     sampling = "temperature=1 top_k=20 top_p=0.95" if sampled else "temperature=0"
     proc.stdin.write(f"GEN {length} {sampling} seed={seed} {prompt}\n")
     proc.stdin.flush()
@@ -25,11 +25,11 @@ def generate(proc, prompt, length, sampled, seed):
             fields = line.split()
             if len(fields) < 9 or int(fields[1]) != len(tokens) or int(fields[2]) != prompt.count(",") + 1:
                 raise RuntimeError(f"incomplete request: {line}")
-            if int(fields[8]):
+            if not prefix and int(fields[8]):
                 raise RuntimeError("unexpected prefix reuse")
             elapsed = float(fields[4])
             accepted, offered = map(int, fields[6:8])
-            return dict(tokens=tokens, generated=len(tokens), finish=fields[5],
+            return dict(tokens=tokens, generated=len(tokens), finish=fields[5], reused=int(fields[8]),
                         prompt_ms=float(fields[3]), decode_ms=elapsed,
                         tok_s=(len(tokens) - 1) * 1000 / elapsed if elapsed > 0 else None,
                         accepted=accepted, offered=offered,
@@ -50,11 +50,13 @@ def run(args, prompts, steps, threshold, reference):
     env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
-               TINTERO_QWEN4_PREFIX="0", TINTERO_QWEN4_SUFFIX_DRAFT=str(int(args.suffix_first)),
+               TINTERO_QWEN4_PREFIX=str(int(args.prefix)), TINTERO_QWEN4_SUFFIX_DRAFT=str(int(args.suffix_first or args.suffix_after)),
                TINTERO_QWEN4_SUFFIX_FIRST=str(int(args.suffix_first)),
                TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1")
     if args.suffix_first:
         env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = "6"
+    elif args.suffix_after:
+        env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = "2"
     cmd = [str(args.engine.resolve()), "--model", str(args.model), "--max-context", str(args.context), "--serve"]
     mode = "reference" if not steps else "dflash" if args.dflash else "mtp"
     if mode == "dflash":
@@ -75,7 +77,7 @@ def run(args, prompts, steps, threshold, reference):
                 raise RuntimeError(f"requested {mode} head is inactive")
             for rep in range(args.repeat):
                 for name, prompt in prompts.items():
-                    result = generate(proc, prompt, args.length, args.sampled, args.seed)
+                    result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix)
                     if not result["tokens"] or (not steps and result["offered"]):
                         raise RuntimeError("invalid generation or unexpected drafts in the reference")
                     if steps and result["generated"] > 2 and not result["offered"]:
@@ -83,7 +85,8 @@ def run(args, prompts, steps, threshold, reference):
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
-                                          serial_verify=args.serial_verify, sampled=args.sampled, seed=args.seed, suffix_first=args.suffix_first,
+                                          serial_verify=args.serial_verify, sampled=args.sampled, seed=args.seed,
+                                          suffix_first=args.suffix_first, suffix_after=args.suffix_after,
                                           prompt_tokens=prompt.count(",") + 1,
                                           total_ms=result["prompt_ms"] + result["decode_ms"],
                                           min_p=threshold if mode == "mtp" else None,
@@ -98,13 +101,7 @@ def run(args, prompts, steps, threshold, reference):
     return ok
 
 
-def edit_prompt(model, length):
-    """Build an exact-length source-editing prompt from the model's own tokenizer."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from serve.server import gguf_frontend
-
-    tokenizer, _ = gguf_frontend(model)
-    source = """import csv
+EDIT_SOURCE = """import csv
 from collections import defaultdict
 from pathlib import Path
 
@@ -139,10 +136,55 @@ def report(inputs, threshold, output):
             for line, problem in rejected:
                 print(f"{path} at line {line} has {problem}")
 """
+
+
+def agent_prompt(model, length):
+    """Render a coding turn with a tool result, test logs and a file to edit."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from serve.server import gguf_frontend
+
+    tokenizer, template = gguf_frontend(model)
+    command = {"name": "inspect_project", "arguments": {"path": "report.py"}}
+    tools = [{"type": "function", "function": {
+        "name": command["name"], "description": "Read a source file and the latest test log.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+    }}]
+    marker = "__TEST_LOG_INSERT__"
+    messages = [
+        {"role": "user", "content": "Rename threshold to cutoff in report.py. Preserve every other line. "
+         "Check the test output first, then return the complete file."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"type": "function", "id": "read_1", "function": command}]},
+        {"role": "tool", "tool_call_id": "read_1",
+         "content": f"pytest -q\n{marker}\nTests passed.\n$ cat report.py\n{EDIT_SOURCE}"},
+    ]
+    text = template.render(messages, tools=tools, enable_thinking=True)
+    if not template.opens_thinking(text) or text.count(marker) != 1:
+        raise ValueError("the GGUF chat template must include the tool result and open <think>")
+    before, after = text.split(marker)
+    head = tokenizer.encode(before, parse_special=True)
+    tail = tokenizer.encode(after, parse_special=True)
+    room = length - len(head) - len(tail)
+    if room < 0:
+        raise ValueError(f"--agent-tokens requires at least {length - room} tokens")
+    logs = []
+    i = 0
+    while len(logs) < room:
+        logs.extend(tokenizer.encode(f"tests/test_report.py::test_import[batch_{i}] PASSED\n"))
+        i += 1
+    return head + logs[:room] + tail
+
+
+def edit_prompt(model, length):
+    """Build an exact-length source-editing prompt from the model's own tokenizer."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from serve.server import gguf_frontend
+
+    tokenizer, _ = gguf_frontend(model)
     edit = tokenizer.encode(
-        "Original Python source:\n\n" + source +
+        "Original Python source:\n\n" + EDIT_SOURCE +
         "\nRevised Python source (rename threshold to cutoff everywhere, preserving all other code):\n\n" +
-        source[:80])
+        EDIT_SOURCE[:80])
     if length < len(edit):
         raise ValueError(f"--edit-tokens must be at least {len(edit)} for this tokenizer")
     context = []
@@ -167,17 +209,21 @@ def main():
     parser.add_argument("--context", type=int, default=131072)
     parser.add_argument("--sampled", action="store_true", help="use the IQ3_XXS preset sampling parameters")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--suffix-first", action="store_true", help="try up to seven matches before chaining MTP")
+    suffix = parser.add_mutually_exclusive_group()
+    suffix.add_argument("--suffix-after", action="store_true", help="extend one MTP proposal with up to two suffix tokens")
+    suffix.add_argument("--suffix-first", action="store_true", help="try up to seven matches before chaining MTP")
+    parser.add_argument("--prefix", action="store_true", help="enable prompt caching and report reused tokens")
+    parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
     parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
     parser.add_argument("--serial-verify", action="store_true",
                         help="advance one token at a time using the multi-row verification arithmetic")
     args = parser.parse_args()
-    if not args.prompts and args.edit_tokens is None:
-        parser.error("provide a prompt file or --edit-tokens")
+    if not args.prompts and args.edit_tokens is None and args.agent_tokens is None:
+        parser.error("provide a prompt file, --edit-tokens or --agent-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
         parser.error("edit prompt and output must fit the context")
-    if args.suffix_first and args.dflash:
-        parser.error("--suffix-first requires embedded MTP")
+    if (args.suffix_first or args.suffix_after) and args.dflash:
+        parser.error("suffix drafting requires embedded MTP")
     if args.length < 3 or args.repeat < 1 or any(not 0 <= p <= 1 for p in args.min_p):
         parser.error("length must be >=3, repeat >=1 and thresholds in [0,1]")
     prompts = {}
@@ -192,6 +238,14 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
         prompts[f"python-edit-{len(ids)}"] = ",".join(map(str, ids))
+    if args.agent_tokens is not None:
+        if not 0 < args.agent_tokens <= args.context - args.length:
+            parser.error("agent prompt and output must fit the context")
+        try:
+            ids = agent_prompt(args.model, args.agent_tokens)
+        except ValueError as exc:
+            parser.error(str(exc))
+        prompts[f"agent-edit-{len(ids)}"] = ",".join(map(str, ids))
     reference = {}
     ok = run(args, prompts, 0, 0, reference)
     for steps in args.steps:

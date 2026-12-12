@@ -245,7 +245,18 @@ On an L4 with 10,600 MiB free, IQ3_XXS, Q8 KV, lazy cache warmup and no prefix r
 
 #### Reusing passages during edits
 
-For requests that preserve long passages of the input, try `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=6` with the five-step MTP preset. A matching suffix in the prompt or generated text can supply up to seven proposals. The engine runs one MTP step to update its state and sends the copied proposals through normal target verification. A mismatch discards the rest of the proposed passage. Without a match, MTP drafts as usual.
+The IQ3_XXS preset enables `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=6` with five-step MTP. To restore the previous policy, set these values to `0` and `2` respectively in the preset. A matching suffix in the prompt or generated text can supply up to seven proposals. The engine runs one MTP step to update its state and sends the copied proposals through normal target verification. A mismatch discards the rest of the proposed passage. Without a match, MTP drafts as usual.
+
+In an ABBA comparison on an L4 with 10,600 MiB free, the sampled 8K Python edit rose from 152 to 179 decode tokens/s on a repeated prompt. After changing one token in the last block, the engine reused 7,168 tokens and decode rose from 141 to 173 tokens/s. Total latency for that request fell from 1.75 to 1.59 seconds. Short Python and Rust completions changed by less than 1%. The comparison used 128 output tokens, seed 42, Q8 verification and the previous suffix policy as the control.
+
+Use `--agent-tokens` for a synthetic coding conversation rendered by the model's chat template. It contains a tool call, test logs, Python source and an open `<think>` block. The requested length includes the entire input. Use `--prefix` with one prompt and two repeats to measure cold and repeated requests. Check `reused` and `first_mismatch` in the JSON output. Compare the earlier strategy (`--suffix-after`) with the IQ3_XXS preset (`--suffix-first`). Omitting both options disables suffix proposals.
+
+```sh
+for policy in --suffix-after --suffix-first; do
+    python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --prefix "$policy" --agent-tokens 32768 --length 256
+    python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --prefix "$policy" --agent-tokens 130304 --length 768
+done
+```
 
 On an L4 starting with 10,600 MiB free, the following two edits retained most of the input. Rates are aggregate greedy decode tokens/s for 256-token replies, excluding the first token. Both configurations used strict verification, Q8 KV and a 90,112-token draft vocabulary.
 
