@@ -593,6 +593,7 @@ struct Session {
         const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
         const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
         const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, kMaxMtpDrafts - 1);
+        const bool suffix_first = use_suffix && suffix_min_direct >= 4 && env_flag("TINTERO_QWEN4_SUFFIX_FIRST");
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
         if (use_suffix) {
@@ -839,17 +840,21 @@ struct Session {
             const int want_mtp = std::min(draft_steps, want_total);
             const auto t_d0 = Clock::now();
             const bool limit_vocab = draft_limit && read + 1 >= full_vocab_until;
-            const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_mtp), limit_vocab);
-            const auto t_d1 = Clock::now();
             int batch[kMaxVerifyTokens];
             batch[0] = id;
-            int usable_drafts = 0;
-            for (int j = 0; j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
+            // Keep the MTP backlog current even when the prompt supplies the entire draft.
+            const int direct = suffix_first && want_total > 1
+                ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
+            const auto proposed = gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp), limit_vocab);
+            const auto t_d1 = Clock::now();
+            int usable_drafts = direct;
+            if (direct) ++suffix_direct_wins;
+            for (int j = 0; !direct && j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
                 const int d = proposed[j];
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
             }
-            int suffix_extra = 0;
+            int suffix_extra = direct ? direct - 1 : 0;
             if (use_suffix && usable_drafts == 1 && want_total > 1) {
                 const int room = std::min(suffix_max_extra, want_total - 1);
                 int ext[kMaxMtpDrafts];
@@ -861,7 +866,7 @@ struct Session {
                         ++suffix_extra;
                     }
                     if (suffix_extra > 0) ++suffix_confirm_wins;
-                } else if (suffix_min_direct >= 4) {
+                } else if (!suffix_first && suffix_min_direct >= 4) {
                     const int droom = std::min(1 + suffix_max_extra, want_total);
                     const int dgot = suffix.propose_direct(ext, droom, suffix_min_direct);
                     if (dgot > 1) {
@@ -876,8 +881,8 @@ struct Session {
                         }
                     }
                 }
-                suffix_extra_proposed += suffix_extra;
             }
+            suffix_extra_proposed += suffix_extra;
             if (rid.empty()) verify_rows = gpu_model->verify(batch, 1 + usable_drafts, compact);
             else {
                 co_yield BatchYield::verify(slot, req.lora_generation, batch, 1 + usable_drafts, &verify_rows, compact);

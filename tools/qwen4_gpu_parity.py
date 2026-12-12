@@ -777,7 +777,8 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
                  "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4",
                  "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS",
                  "TINTERO_QWEN4_MTP_MIN_P", "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_SNAPS",
-                 "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT", "TINTERO_QWEN4_HEAD_PROXY",
+                 "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT", "TINTERO_QWEN4_SUFFIX_FIRST",
+                 "TINTERO_QWEN4_HEAD_PROXY",
                  "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
                  "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS",
                  "TINTERO_QWEN4_DRAFT_N"):
@@ -1050,6 +1051,41 @@ def test_verify_decode_math(engine, model, tmp, draft, label):
         for a, b in zip(reference, verified)
     )
     print(f"[{'PASS' if ok else 'FAIL'}] low-bit {label} with single-token arithmetic")
+    return ok
+
+
+def test_suffix_first(engine, tmp):
+    """Force an incorrect direct draft, then resume MTP with the verified prefix."""
+    def low_target(tensors):
+        for i, (name, shape, kind, data) in enumerate(tensors):
+            if name == "output.weight":
+                keep = len(data) * 32 // shape[1]
+                tensors[i] = (name, shape, kind, data[:keep] + bytes(len(data) - keep))
+        return tensors
+
+    model, _, draft = build_mini_qwen4(tmp, transform_tensors=low_target)
+    # Every possible first output completes a four-token match with a wrong continuation.
+    tail = [61, 62, 63, 64, 65, 66, 67]
+    prompt = [tok for i in range(32) for tok in [41, 42, 43, i, *tail]] + [41, 42, 43]
+    lengths = [2, 3, 4, 9, 32]
+    lines = [f"GEN {n} temperature=0 " + ",".join(map(str, prompt)) for n in lengths]
+    env = {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}
+    _, reference = serve_requests(engine, model, lines, tmp, env)
+    env.update(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1",
+               TINTERO_QWEN4_MTP_STEPS="5", TINTERO_QWEN4_MTP_MIN_P="0",
+               TINTERO_QWEN4_DRAFT_TRACE="1", TINTERO_QWEN4_SUFFIX_DRAFT="1",
+               TINTERO_QWEN4_SUFFIX_FIRST="1", TINTERO_QWEN4_SUFFIX_MIN_DIRECT="4",
+               TINTERO_QWEN4_SUFFIX_MAX_EXTRA="6", TINTERO_QWEN4_SUFFIX_MIN_PROMPT="256")
+    _, verified = serve_requests(engine, model, lines, tmp, env, draft)
+    ok = len(reference) == len(verified) == len(lines)
+    for n, ref, got in zip(lengths, reference, verified):
+        ok &= not (ref["error"] or got["error"])
+        ok &= len(ref["ids"]) == n and ref["ids"] == got["ids"] and max(ref["ids"]) < 32
+        if n >= 4:
+            expected = ",".join(map(str, tail[:n - 2]))
+            ok &= bool(got["drafts"] and got["drafts"][0].endswith(f"proposed={expected} accepted=0"))
+    print(f"[{'PASS' if ok else 'FAIL'}] direct suffix rollback and generation limits")
     return ok
 
 
@@ -1636,6 +1672,8 @@ def main():
         all_ok = test_invalid_cache_limit(engine, single)
         with tempfile.TemporaryDirectory() as vd:
             all_ok &= test_draft_vocab(engine, Path(vd))
+        with tempfile.TemporaryDirectory() as vd:
+            all_ok &= test_suffix_first(engine, Path(vd))
         expected = {}
         for name, split, prompt, gen in CASES:
             model = split1 if split else single

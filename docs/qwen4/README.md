@@ -209,6 +209,19 @@ On the same two short prompts, five-step MTP with this option matched all 256 ID
 
 The default MTP prose run generated a different continuation. The opt-in mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
 
+#### Reusing passages during edits
+
+For requests that preserve long passages of the input, try `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=6` with the five-step MTP preset. A matching suffix in the prompt or generated text can supply up to seven proposals. The engine runs one MTP step to update its state and sends the copied proposals through normal target verification. A mismatch discards the rest of the proposed passage. Without a match, MTP drafts as usual.
+
+On an L4 starting with 10,600 MiB free, the following two edits retained most of the input. Rates are aggregate greedy decode tokens/s for 256-token replies, excluding the first token. Both configurations used strict verification, Q8 KV and a 90,112-token draft vocabulary.
+
+| Edit | Standard | Suffix first | Standard, cached prefix | Suffix first, cached prefix |
+|---|---:|---:|---:|---:|
+| Rename a Python variable | 137.0 | 152.6 | 149.6 | 170.1 |
+| Replace two words in English prose | 152.6 | 172.5 | 162.4 | 190.0 |
+
+Each cell covers four replies. The first pair of columns includes the first request in each of two processes with prefix reuse disabled. The cached measurements use the two exact repeats after the initial request in each process, in ABBA order. All 104 replies across the configuration sweep and cache tests matched single-token decoding, including 16 sampled replies. A separate 131,040-token prompt matched all 32 output IDs and the final prompt logits byte for byte. Free-form code review and summary prompts had no direct matches. These edit rates depend on source overlap.
+
 #### Limiting the MTP draft vocabulary
 
 For an experimental speedup with strict verification, set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` and `TINTERO_QWEN4_DRAFT_VOCAB=90112`. The MTP proxy then searches IDs 0 through 90,111 while the last 32 prompt and generated tokens are in that range. A higher ID restores the full search for the next 32 positions. The target still verifies each proposal with the original vocabulary. The search limit can change draft probabilities, acceptance and the number of verification rounds. Check performance on your own languages and tokenizer before enabling it.
@@ -364,6 +377,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
 | `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Set to 1 to use single-token arithmetic for dense projections, routed experts and split-KV attention during single-request MTP or DFlash2 verification with up to seven draft tokens per block. Slower, useful for greedy parity checks. Default 0. Leaves prefill, the draft head, larger verification blocks and batched verification unchanged. |
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
+| `TINTERO_QWEN4_SUFFIX_FIRST` | Search for a direct continuation before chaining MTP (default 0). Requires suffix drafting, a prompt of at least `TINTERO_QWEN4_SUFFIX_MIN_PROMPT` tokens (default 256) and a match of at least `TINTERO_QWEN4_SUFFIX_MIN_DIRECT` tokens (default 7, below 4 disables direct matches). The proposal budget is the larger of MTP steps and 1 + suffix max extra, capped at 7. |
 | `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). |
 | `TINTERO_QWEN4_DRAFT_VOCAB` | Experimental MTP search limit. Requires the draft proxy and `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`. Set above the shortlist size and below the vocabulary size. Default 0 searches the full vocabulary. |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
