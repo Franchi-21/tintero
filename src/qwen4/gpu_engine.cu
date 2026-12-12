@@ -1930,24 +1930,21 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
 
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = row + size_t(b) * 176;
-        const uint8_t* sc = blk + 4;
         const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk + 16 + at);
         const uint32_t q = *reinterpret_cast<const uint32_t*>(blk + 48 + 4 * lane);
         const int ql = static_cast<int>((q & 0x0F0F0F0Fu) | (((qh >> bit_lo) & 0x01010101u) << 4));
         const int qhi = static_cast<int>(((q >> 4) & 0x0F0F0F0Fu) | (((qh >> bit_hi) & 0x01010101u) << 4));
-        int s_lo, m_lo, s_hi, m_hi;
-        if (pair < 2) {
-            s_lo = sc[2 * pair] & 63;
-            m_lo = sc[2 * pair + 4] & 63;
-            s_hi = sc[2 * pair + 1] & 63;
-            m_hi = sc[2 * pair + 5] & 63;
-        } else {
-            s_lo = (sc[2 * pair + 4] & 15) | ((sc[2 * pair - 4] >> 6) << 4);
-            m_lo = (sc[2 * pair + 4] >> 4) | ((sc[2 * pair] >> 6) << 4);
-            s_hi = (sc[2 * pair + 5] & 15) | ((sc[2 * pair - 3] >> 6) << 4);
-            m_hi = (sc[2 * pair + 5] >> 4) | ((sc[2 * pair + 1] >> 6) << 4);
-        }
-        const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+        // Decode two scales and minima together. The last two pairs take
+        // their high bits from the first two pairs.
+        const auto* words = reinterpret_cast<const uint32_t*>(blk);
+        const uint4 header = make_uint4(words[0], words[1], words[2], words[3]);
+        const uint32_t shift = (pair & 1) * 16;
+        const unsigned a = header.y >> shift, c = header.z >> shift, e = header.w >> shift;
+        const unsigned ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
+        const unsigned mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        const int s_lo = ss & 63, s_hi = ss >> 8, m_lo = mm & 63, m_hi = mm >> 8;
+        const float d = __half2float(__ushort_as_half(header.x));
+        const float dmin = __half2float(__ushort_as_half(header.x >> 16));
         const float ds_lo = d * float(s_lo), ds_hi = d * float(s_hi);
         const float dm_lo = -dmin * float(m_lo), dm_hi = -dmin * float(m_hi);
 
@@ -2004,11 +2001,12 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
         const uint32_t tops = uint32_t(hi16[0]) | (uint32_t(hi16[1]) << 16);
         const uint32_t u1 = (nibbles & 0x0F0F0F0Fu) | (((tops >> (2 * sub)) & 0x03030303u) << 4);
         const uint32_t u2 = ((nibbles >> 4) & 0x0F0F0F0Fu) | (((tops >> (2 * sub + 4)) & 0x03030303u) << 4);
-        const int32_t q1 = static_cast<int32_t>((u1 & 0x1F1F1F1Fu) | ((~u1 & 0x20202020u) * 7u));
-        const int32_t q2 = static_cast<int32_t>((u2 & 0x1F1F1F1Fu) | ((~u2 & 0x20202020u) * 7u));
+        // Set bit 7 before subtracting 32 to prevent borrowing across bytes.
+        const int32_t q1 = static_cast<int32_t>(((u1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int32_t q2 = static_cast<int32_t>(((u2 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
 
         const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
-        const float d = load_half_u8(blk + 208);
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk + 208));
         const float ds1 = d * static_cast<float>(sc[2 * first + (at >> 4)]);
         const float ds2 = d * static_cast<float>(sc[2 * second + (at >> 4)]);
 
@@ -10604,7 +10602,8 @@ void launch_gemv_q5k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 float* d_y, int M, cudaStream_t s) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        constexpr int rows = 4;
+        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
@@ -10614,7 +10613,8 @@ void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 float* d_y, int M, cudaStream_t s) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        constexpr int rows = 4;
+        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
