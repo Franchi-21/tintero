@@ -11413,6 +11413,7 @@ struct GpuModel::Impl {
     GpuBuf d_emb_stage, d_iota;
     uint8_t* h_emb_stage = nullptr;
     size_t h_emb_stage_bytes = 0;
+    cudaEvent_t emb_stage_done = nullptr;
     int iota_cap = 0;
     TensorView output_w;
     GpuMixer head_mixer;
@@ -11641,6 +11642,7 @@ struct GpuModel::Impl {
         check_cuda(cudaStreamCreate(&stream), "create stream");
         check_cuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "create copy stream");
         check_cuda(cudaStreamCreateWithFlags(&qsa_stream, cudaStreamNonBlocking), "create qsa stream");
+        check_cuda(cudaEventCreateWithFlags(&emb_stage_done, cudaEventDisableTiming), "create embedding staging event");
         check_cuda(cudaEventCreateWithFlags(&route_ready_ev, cudaEventDisableTiming), "create route_ready_ev");
         check_cuda(cudaEventCreateWithFlags(&route_d2h_ev, cudaEventDisableTiming), "create route_d2h_ev");
         check_cuda(cudaEventCreateWithFlags(&upload_done_ev, cudaEventDisableTiming), "create upload_done_ev");
@@ -12959,6 +12961,7 @@ struct GpuModel::Impl {
         ple_file.close();
         if (h_ple_idx) cudaFreeHost(h_ple_idx);
         if (h_ple_emb) cudaFreeHost(h_ple_emb);
+        if (emb_stage_done) cudaEventDestroy(emb_stage_done);
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_route_ids) cudaFreeHost(h_route_ids);
         if (h_route_w) cudaFreeHost(h_route_w);
@@ -18612,6 +18615,9 @@ struct GpuModel::Impl {
         if (tv.on_gpu || M <= 0) return;
         const int want_cap = std::max(M, kMaxVerifyTokens);
         const size_t want_bytes = size_t(want_cap) * tv.row_bytes;
+        // Windowed MTP can enqueue several chunks without a host sync. The pinned
+        // source must stay intact until the previous H2D copy has consumed it.
+        check_cuda(cudaEventSynchronize(emb_stage_done), "wait for embedding staging buffer");
         if (want_bytes > h_emb_stage_bytes) {
             if (h_emb_stage) cudaFreeHost(h_emb_stage);
             check_cuda(cudaMallocHost(&h_emb_stage, want_bytes), "alloc h_emb_stage");
@@ -18632,6 +18638,7 @@ struct GpuModel::Impl {
         }
         check_cuda(cudaMemcpyAsync(d_emb_stage.ptr, h_emb_stage, size_t(M) * tv.row_bytes,
                                    cudaMemcpyHostToDevice, stream), "upload host token_embd rows");
+        check_cuda(cudaEventRecord(emb_stage_done, stream), "record embedding upload");
     }
 
     void launch_embed_broadcast(const TensorView& tv, const int* d_tok_ptr, float* d_out, int M) {

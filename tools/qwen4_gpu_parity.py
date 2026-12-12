@@ -1104,18 +1104,19 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=
     env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", "TINTERO_QWEN4_PREFILL_CHUNK": str(c),
            "TINTERO_QWEN4_DRAFT_TRACE": "1", "TINTERO_QWEN4_MTP_STEPS": "2"}
     env.update(settings or {})
-    cases = [(2 * c, "0"), (8 * c, "0")]
+    cases = [(2 * c, "0", "0"), (8 * c, "0", "0")]
     if check_lazy:
-        cases.append((8 * c, "1"))
+        # Multiple MTP chunks share one pinned host buffer when embeddings are offloaded.
+        cases.extend([(8 * c, "1", "0"), (8 * c, "1", "1")])
     ok = True
     for prefix in ("0", "1"):
         _, chunked = serve_requests(engine, model, lines, tmp,
                                     dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW="0",
                                          TINTERO_QWEN4_LAZY_AFTER_PREFILL="0"), draft)
-        for window, lazy in cases:
+        for window, lazy, host_embd in cases:
             _, rows = serve_requests(engine, model, lines, tmp,
                                      dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW=str(window),
-                                          TINTERO_QWEN4_LAZY_AFTER_PREFILL=lazy), draft)
+                                          TINTERO_QWEN4_LAZY_AFTER_PREFILL=lazy, TINTERO_QWEN4_HOST_EMBD=host_embd), draft)
             problems = []
             for i, (a, b) in enumerate(zip(chunked, rows)):
                 for key in ("ids", "logits", "reused", "error", "drafts"):
@@ -1125,7 +1126,7 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=
                     problems.append(f"request {i}: nothing to compare")
             good = not problems
             ok &= good
-            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, lazy={lazy}, "
+            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, lazy={lazy}, host_embd={host_embd}, "
                   f"checkpoints {'on' if prefix == '1' else 'off'}" + "".join(f"\n  {p}" for p in problems))
     return ok
 
