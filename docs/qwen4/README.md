@@ -226,6 +226,23 @@ python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial
 
 On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verification reference for 24 responses of 256 tokens each. The four sampled prompts covered Python, English prose, Spanish and Rust. The Python and English prompts also ran greedy. DFlash2 with three and five proposals matched on greedy requests. For sampling, coupling matched all 16 fast-mode responses tested, with a speed cost on prose. The uncoupled sampler matched none of 32 sampled responses. On the first 60 teacher-forced positions after the initial output of each of four prompts, verification widths 2, 4 and 6 gave identical full logits. Mean KL divergence from the original single-row distribution to the fast distribution was 0.00392 nats per position. Ten of 240 positions changed the top candidate.
 
+#### DFlash2 prefill with offloaded experts
+
+Set `TINTERO_QWEN4_DFLASH_PREFILL_WINDOW=1` to reuse expert uploads across several target chunks. The engine saves the target activations needed to rebuild the draft KV ring, starting at the first whole chunk that overlaps the draft sliding window. For five taps of width 2,048 and a 2,048-token ring, a full 8,192-token window with 1,024-token chunks needs 80 MiB of temporary storage. A partial window can require one more chunk. The engine splits a window at a prefix checkpoint to save the ring at the correct position.
+
+To compare both paths, set `draft` to the DFlash2 GGUF path and run the same edit with each setting.
+
+```sh
+export TINTERO_QWEN4_DFLASH_COUPLED=1 TINTERO_QWEN4_DFLASH_MIN_P=0.55
+export TINTERO_QWEN4_PREFILL_WINDOW=8192 TINTERO_QWEN4_PREFILL_CHUNK=1024
+export TINTERO_QWEN4_WIN_MOE_BM=8192 TINTERO_QWEN4_WIN_MOE_SLICE=256
+for window in 0 1; do
+    TINTERO_QWEN4_DFLASH_PREFILL_WINDOW=$window python3 tools/qwen4_mtp_bench.py "$engine" "$model" --dflash "$draft" --steps 5 --sampled --serial-verify --edit-tokens 8192 --length 128
+done
+```
+
+On an L4 with 10,600 MiB free, IQ3_XXS, Q8 KV, lazy cache warmup and no prefix reuse, warm prefill rose from 1,715 to 3,270 tokens/s. Decode fell from 144 to 134 tokens/s. Mean time for the complete edit fell from 5.66 to 3.46 seconds across two warm runs per setting. One 131,040-token edit with 32 output tokens took 82.58 seconds with chunked prefill and 43.92 seconds with windowed prefill. Both lengths matched the seeded serial Q8 reference. Measure total latency on your own prompt and output lengths, especially for short inputs.
+
 #### Reusing passages during edits
 
 For requests that preserve long passages of the input, try `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=6` with the five-step MTP preset. A matching suffix in the prompt or generated text can supply up to seven proposals. The engine runs one MTP step to update its state and sends the copied proposals through normal target verification. A mismatch discards the rest of the proposed passage. Without a match, MTP drafts as usual.
@@ -378,6 +395,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PLE_ROW_CACHE_MIB` | Row data budget in MiB, default 32. The cache holds at most 131,072 rows and allocates its index separately. |
 | `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0. |
 | `TINTERO_QWEN4_PLE_NEXT_WINDOW` | With file-backed PLE and read-ahead enabled, set to 1 to fetch up to one more prompt window after the last PLE gather in the current window. Default 0. This can hide random reads on slow storage. It adds cache work and can delay cancellation until the read finishes. A prompt that fits in one window has no following window to fetch. |
+| `TINTERO_QWEN4_DFLASH_PREFILL_WINDOW` | Enable layer-major prefill for text with a sliding-window DFlash2 drafter, elastic KV and offloaded experts. Defaults to 0. Uses the target prefill window below. |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
 | `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Positive upper limit in MiB for the VRAM expert cache (unset for automatic sizing), including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |

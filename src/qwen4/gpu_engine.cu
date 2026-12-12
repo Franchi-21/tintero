@@ -11496,7 +11496,8 @@ struct GpuModel::Impl {
     GpuBuf d_logits;
     GpuBuf d_dequant_ws;
     GpuBuf d_dense_stage;
-    GpuBuf d_win_res;
+    GpuBuf d_win_res, d_win_df_taps;
+    const bool df_window_opt = env_flag("TINTERO_QWEN4_DFLASH_PREFILL_WINDOW");
     GpuBuf d_win_tokens;
     GpuBuf d_win_hidden_q8, d_win_hidden_ds, d_win_hidden_half;
     GpuBuf d_win_scatter, d_win_exp_ids, d_win_exp_w;
@@ -12680,6 +12681,7 @@ struct GpuModel::Impl {
     void release_prefill_scratch() {
         destroy_graphs();
         d_win_res.free();
+        d_win_df_taps.free();
         d_win_tokens.free();
         d_win_hidden_q8.free();
         d_win_hidden_ds.free();
@@ -12785,15 +12787,29 @@ struct GpuModel::Impl {
         alloc_activation_scratch(M);
     }
 
+    bool window_supported() const {
+        return !has_dflash || (df_window_opt && elastic_enabled && df_window > 0 && image_prompt.images.empty());
+    }
+
+    // Only the last sliding window survives in the draft KV ring. Round
+    // down to preserve the original GEMM shapes, including a partial tail.
+    int first_draft_chunk(int W) const {
+        return has_dflash ? (std::max(0, W - df_window) / prefill_chunk) * prefill_chunk : W;
+    }
+
+    size_t draft_window_bytes(int W) const {
+        return size_t(W - first_draft_chunk(W)) * df_n_taps * width * sizeof(float);
+    }
+
     bool fuse_window_residual(int W) const {
         return is_sm89() && elastic_enabled && width == 2048 && W <= kDefaultPrefillWindow &&
-               W > prefill_chunk && !has_dflash && cache.total_rows > 0;
+               W > prefill_chunk && window_supported() && cache.total_rows > 0;
     }
 
     void enter_prefill_mode(int W, int M) {
         if (M <= kMaxVerifyTokens) return;
-        const size_t need_win = (W > prefill_chunk && !has_dflash)
-            ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + (size_t(384) << 20)) : 0;
+        const size_t need_win = (W > prefill_chunk && window_supported())
+            ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + draft_window_bytes(W) + (size_t(384) << 20)) : 0;
         const size_t need_act = (alloc_scratch_M < M)
             ? size_t(M) * (size_t(380) << 10) + lora_scratch_bytes(M) : 0;
         const size_t updates = fuse_window_residual(W) ? size_t(W) * (width + streams) * sizeof(float) : 0;
@@ -20117,7 +20133,7 @@ struct GpuModel::Impl {
     }
 
     int effective_prefill_window() const {
-        if (cache.total_rows > 0 && !has_dflash && prefill_window > prefill_chunk) {
+        if (cache.total_rows > 0 && window_supported() && prefill_window > prefill_chunk) {
             int w = prefill_window;
             if (elastic_enabled && w > kDefaultPrefillWindow) {
                 size_t free_b = 0, total_b = 0;
@@ -20130,7 +20146,7 @@ struct GpuModel::Impl {
                         + (size_t(256) << 20) + min_free;
                     const size_t budget = free_b + d_win_res.bytes + shrinkable_pool_bytes();
                     while (w > kDefaultPrefillWindow) {
-                        const size_t need_win = size_t(w) * row_bytes_f;
+                        const size_t need_win = size_t(w) * row_bytes_f + draft_window_bytes(w);
                         const size_t need_kv = kv_short_bytes(std::min(max_ctx, pos + w));
                         if (budget >= need_other + need_win + need_kv) break;
                         w = std::max(kDefaultPrefillWindow, w - prefill_chunk * 4);
@@ -20166,7 +20182,9 @@ struct GpuModel::Impl {
             ahead.start_next();
             reader = &ahead;
         }
-        if (W <= prefill_chunk || cache.total_rows == 0 || has_dflash || verifying || prefill_window <= prefill_chunk) {
+        // An intermediate checkpoint also needs the draft KV ring at that boundary.
+        if (W <= prefill_chunk || cache.total_rows == 0 || !window_supported() || verifying ||
+            prefill_window <= prefill_chunk || (has_dflash && checkpoint_at > 0)) {
             Vec out;
             for (int off = 0; off < W; off += prefill_chunk) {
                 if (checkpoint_at > 0 && off == checkpoint_at) save_prefix(PrefixPoint::ChunkBoundary);
@@ -20244,6 +20262,9 @@ struct GpuModel::Impl {
             profiled_tokens[1] += W;
         }
 
+        const int draft_start = first_draft_chunk(W);
+        const size_t tap_stride = size_t(df_n_taps) * width;
+        if (has_dflash) d_win_df_taps.alloc(draft_window_bytes(W));
         const bool fused = fuse_window_residual(W);
         if (fused) {
             d_win_block_out.alloc(size_t(W) * width * sizeof(float));
@@ -20294,6 +20315,11 @@ struct GpuModel::Impl {
                     }
                     run_mixer_read(L.attn_mixer, cnt);
                     tick(kMixer, W);
+                    if (sub >= draft_start && L.dflash_tap_idx >= 0) {
+                        float* taps = d_win_df_taps.as<float>() + size_t(sub - draft_start) * tap_stride;
+                        dflash2_k::capture_tap_kernel<<<dim3((width + 255) / 256, cnt), 256, 0, stream>>>(
+                            d_hidden.as<float>(), taps, cnt, width, df_n_taps, L.dflash_tap_idx);
+                    }
                     if (L.is_recurrent) { run_recurrent(L, cnt, sub_pos); tick(kRecurrent, W); }
                     else { run_attention(L, cnt, sub_pos, false); tick(kAttention, W); }
                     run_combine(L.id, cnt);
@@ -20373,6 +20399,11 @@ struct GpuModel::Impl {
             tick(kHead, W);
         }
 
+        for (int sub = draft_start; sub < W; sub += M) {
+            const float* taps = d_win_df_taps.as<float>() + size_t(sub - draft_start) * tap_stride;
+            dflash_inject(win_start + sub, std::min(M, W - sub), taps);
+            tick(kDraft, W);
+        }
         if (has_mtp && image_prompt.images.empty()) {
             // The MTP block reads each token with the last-layer residual of the token before it.
             // Row 0 of d_mtp_h holds the one the previous pass ended on.
@@ -20478,8 +20509,12 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
     }
     const int step_w = impl_->effective_prefill_window();
     Vec out;
-    for (int off = 0; off < count; off += step_w) {
-        const int w = std::min(step_w, count - off);
+    for (int off = 0; off < count;) {
+        int w = std::min(step_w, count - off);
+        // Finish the draft KV ring before saving an intermediate prefix.
+        if (impl_->has_dflash && step_w > impl_->prefill_chunk && checkpoint_at > off &&
+            checkpoint_at < off + w && checkpoint_at % impl_->prefill_chunk == 0)
+            w = checkpoint_at - off;
         const bool is_last = (off + w == count);
         int local_ckpt = -1;
         if (checkpoint_at >= 0) {
@@ -20488,6 +20523,7 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
         }
         out = impl_->run_window(tokens + off, w, logits && is_last, local_ckpt, is_last ? compact : nullptr,
                                 is_last ? following : std::min(step_w, count - off - w));
+        off += w;
     }
     return out;
 }
