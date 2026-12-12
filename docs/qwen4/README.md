@@ -109,6 +109,10 @@ A separate ABBA run used prefix caching, temperature 1, top-k 20, top-p 0.95 and
 
 Short prompts can produce different continuations after the parity fixes. With a 14-token prose prompt, the previous cached and fully resident builds diverged at generated token 14. With the fixes, the initial logits matched bit for bit and all 256 greedy tokens agreed between the two memory configurations.
 
+### Expert cache across topic changes
+
+For sessions that switch topics frequently, try `TINTERO_QWEN4_FAST_CACHE_DECAY=1`. On an L4 with 10,600 MiB free, each process alternated code and prose three times, then cycled through SQL, Rust, Spanish and Chinese twice. With strict five-step MTP, a 90,112-token draft vocabulary and prefix reuse disabled, total decode uploads per process dropped from 74.64 to 56.78 GiB for greedy generation and from 82.81 to 62.45 GiB with sampling. Each reply had 256 tokens. On the second four-topic cycle, aggregate decode throughput improved by 2.7–5.7% across four paired runs. On repeated greedy code and prose, throughput fell by up to 3.6%. The preset retains the longer interval.
+
 ### Overlapping PLE reads across prompt windows
 
 For long prompts on slow storage, try `TINTERO_QWEN4_PLE_READ_AHEAD=1` with `TINTERO_QWEN4_PLE_NEXT_WINDOW=1`. Once the current window has gathered its per-layer embeddings, a host worker reads the next window's rows into the existing cache while the GPU runs the remaining layers. The worker finishes before the engine advances to the next window. The GPU still computes the authoritative row indices.
@@ -316,6 +320,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
 | `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Positive upper limit in MiB for the VRAM expert cache (unset for automatic sizing), including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
+| `TINTERO_QWEN4_FAST_CACHE_DECAY` | Set to 1 to halve expert cache scores and admission frequencies every 8 decode calls instead of 64. Try this when requests frequently switch topics. Repeated prompts can slow down. Default 0. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
 | `TINTERO_QWEN4_PLE_DIRECT` | Set to `1` to request direct reads of the mapped GGUF shard (default `0`). The startup log reports the selected reader. |
