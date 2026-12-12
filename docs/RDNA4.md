@@ -7,7 +7,7 @@ This branch targets single-GPU HIP inference. The test card is an AMD Radeon AI 
 ## Decisions
 
 * Keep the initial 32,768-position FP8 preset available as a reference. Measure the effect of compute settings with the same model, context, chunk size and sampling.
-* Use native contiguous accumulator rows in the dense and expert matrix products on gfx12. Output element i belongs to row 8 × half-wave + i. Choosing the row at store time removes four cross-lane transfers per A fragment. Attention and single-token kernels still rely on the even/odd layout for their intermediate operations and retain the adapter.
+* Use native contiguous accumulator rows in the dense and expert matrix products on gfx12. Output element i belongs to row 8 × half-wave + i. Choosing the row at store time removes four cross-lane transfers per A fragment. The gfx1201 attention kernel below also uses native PV output rows. Other targets keep their existing attention layout.
 * Apply the existing IQ4_NL cancellation check to grouped gate and up projections on gfx12. Ten bitwise comparisons failed on the R9700 before the fix. Keep the original tolerances.
 * Stage mapped expert weights through two 64 MiB buffers on RDNA 4 with `IK2_FAST_LOAD=1`. On this low-RAM machine the unstaged load repeatedly read the same file regions. The first successful staged load took 211 seconds. Exclude loading from token rates.
 * Keep the CMake defaults at gfx1100 and gfx1151. The HIP Docker build also emits gfx1201 code, increasing build work and potentially image size. The CUDA and Metal presets are unchanged.
@@ -76,7 +76,7 @@ The control used `64b5d5c0` (the `3f43d5ac` engine with the Prefill preset). Bot
 | 2,048 | 128 | 94.26 | 97.49 | 3.43% | 0.695 | 0.694 |
 | 4,096 | 128 | 93.09 | 96.31 | 3.46% | 1.273 | 1.277 |
 
-Use the normal CMake link order. An experimental link that placed the replacement object ahead of the static libraries produced different continuations and slower prefill. Replacing the object inside `libik2_kernels.a` and using the original link order restored agreement. Only the latter binary contributes to the table. The cause of the link-order sensitivity remains open.
+Use the normal CMake link order. An experimental link that placed the replacement object ahead of the static libraries produced different continuations and slower prefill. Replacing the object inside `libik2_kernels.a` and using the original link order restored agreement. Only the latter binary contributes to the table. See [the controlled BLAS comparison](#investigating-link-order) for a way to reproduce and isolate the discrepancy.
 
 The HIP indexed test now includes a single token with eight IQ4_NL picks. It compares hidden values, down projections and the combined output bit for bit with grouped verification. On the R9700 the final library passed 894 default checks, 896 with the Prefill environment, 50 indexed checks and 196 grouped checks.
 
@@ -142,3 +142,79 @@ The R9700 is the only physical GPU in this comparison. Cross-compilation checks 
 The active HIP compiler passed syntax checks on the five changed HIP translation units targeting gfx1100, gfx1151, gfx1200 and gfx1201 together. For `ik2_rdna3.hip`, the device ELF `.text` sections on gfx1100 and gfx1151 each matched the corresponding build from `main` (`a33fb539`) byte for byte with the same compiler and release flags. This comparison covers that translation unit only.
 
 The preprocessed device source for `ik2_matmul_kernels.cu` also matched `main` on both gfx11 targets after ignoring blank lines. On the R9700, 894 kernel checks passed with the default environment and 896 with the fast settings. The DFlash2, indexed verification and grouped MoE tests passed. The local Python compatibility, settings and metrics suites passed all 14 tests. CUDA, Metal, Windows, high concurrency and full-context performance were outside this test run.
+
+## Quality and context checks on gfx1201
+
+The original and Prefill presets use the same IQ4_NL model, greedy decoding and the direct answer channel. This is a small regression fixture with eight questions per subject. The code questions test Python output prediction. They do not measure writing programs or solving tasks with a reasoning budget.
+
+Run from the repository root with the dependencies used by `tests/ik2_multiple_choice.py`. The output directory holds the raw responses and per-question JSONL scores. Use `--engine PATH` to test a separate build or `--score PATH` to rescore a matching engine log. Keep each run in a separate directory. The script rejects overlapping reference and output logs, including hard links and symlinks, before writing any files.
+
+```sh
+python3 tests/ik2_r9700.py docs/inkling2-mini/ik2-mini-gfx1201.json /tmp/r9700-original
+python3 tests/ik2_r9700.py docs/inkling2-mini/ik2-mini-gfx1201-prefill.json /tmp/r9700-prefill --extended
+python3 tests/ik2_r9700.py docs/inkling2-mini/ik2-mini-gfx1201-prefill.json /tmp/r9700-candidate --extended \
+  --engine /path/to/candidate/tintero --compare /tmp/r9700-prefill/engine.log
+```
+
+The short questions have no shared archive. For the second pass the engine warms a 2,048-token archive from the frozen 8K prompt and must reuse it for every question. The original preset ran at its 32K capacity. The extended run overrides only the context limit to 131,072. Its first ten requests warm up and measure uncached decode with 128 timed steps at offsets 0, 1 and 2. Compare binaries using the same preset and capacity.
+
+| Profile and input | Reasoning | Python | Facts | Total |
+|---|---:|---:|---:|---:|
+| Original, short | 3/8 | 4/8 | 8/8 | 15/24 |
+| Prefill, short | 3/8 | 4/8 | 8/8 | 15/24 |
+| Original, archive | 3/8 | 4/8 | 8/8 | 15/24 |
+| Prefill, archive | 4/8 | 4/8 | 8/8 | 16/24 |
+
+All 24 short answers agreed. With the archive, reasoning question 1 changed from C to B (correct) and question 7 from B to C (both wrong). All answers parsed. This sample cannot establish an overall quality gain.
+
+The retrieval test places a four-word phrase halfway through repeated background text. Each input leaves 64 positions for output. A second request appends one token to the input and times 32 decode steps after prefix reuse. These are single samples per depth, with a different phrase at each depth.
+
+## R9700 attention tuning
+
+The fused Q8 projection takes about 19% of the earlier short-context decode trace. Sweeping 1, 2, 4 and 8 waves per block and unroll factors 6, 9 and 18 produced small differences among the best variants. In a follow-up alternating four and eight waves, sliding projections took 39.39 and 39.28 µs, full projections 30.91 and 30.81 µs. Loading 24 scales per wave and broadcasting them also failed to improve either shape. Keep the existing four waves and six steps. These synthetic runs used K=2,304, 8,576 or 6,528 Q8 rows, 24 or 88 FP16 side rows and 16 rotating weight sets. Each sample used 100 warm-up launches and nine intervals of 100 timed launches.
+
+For attention itself, gfx1201 now permutes the K fragment index within each 256-byte LDS row. For row-major values it also permutes the destination columns during the transpose. The reader reverses each permutation with the same XOR. Already transposed paged values keep their original layout. This spreads the accesses across LDS banks without increasing the allocation. Read staged keys in even/odd order so that QK masking and softmax summation order stay unchanged. PV can use native contiguous accumulator rows as long as both rescaling and the final store use the same mapping. Non-staged QK retains the adapter.
+
+Isolated FP8 results in µs per call, including split reduction, on gfx1201. The input used 24 query heads, eight KV heads, width 128, a linear cache and full attention. Prefill used four waves and eight splits for 512 queries. Staged single-token decode used 128 splits. Run order was old, new, new, old. Each entry averages two medians of nine HIP event intervals of four prefill or 100 decode calls. Output checksums agreed at all six shapes.
+
+| Keys | Prefill before | Prefill after | Decode before | Decode after |
+|---:|---:|---:|---:|---:|
+| 1,024 | 391.17 | 274.01 | 56.82 | 55.04 |
+| 8,192 | 3,095.65 | 1,967.16 | 128.65 | 117.66 |
+| 32,768 | 11,728.62 | 7,468.27 | 357.15 | 319.89 |
+
+Native rows alone changed the 32K prefill result by less than 1%. Padding K by one fragment reduced it to about 8.58 ms. The XOR layout reduced it further and retained the original allocation. These are kernel measurements. The full model also spends time in projections, experts, cache management and other work.
+
+### End-to-end results
+
+The Prefill profile at 131,072 positions on `5765fee8` was the control for the same profile with the attention change. All 65 responses matched in token IDs, input length, prefix reuse and finish reason. Both builds retrieved all three phrases exactly. The largest prompt used four KV slabs. Device-wide VRAM usage sampled during the control run was about 21.6 GiB with all experts resident. This is a point measurement, not a peak or a guarantee for other models.
+
+| Uncached input | Prefill before (s) | Prefill after (s) | Decode before (tok/s) | Decode after (tok/s) |
+|---:|---:|---:|---:|---:|
+| 32,704 | 12.426 | 10.649 | 77.86 | 79.60 |
+| 65,472 | 30.583 | 25.279 | 64.39 | 66.25 |
+| 131,008 | 86.100 | 66.131 | 48.63 | 50.63 |
+
+For shorter inputs the medians of three samples show a prefill benefit and very little change in decode. All rates below are tokens per second.
+
+| Input | Prefill before | Prefill after | Decode before | Decode after |
+|---:|---:|---:|---:|---:|
+| 512 | 1,615 | 1,673 | 100.39 | 100.31 |
+| 2,048 | 2,771 | 2,926 | 97.78 | 97.71 |
+| 4,096 | 3,094 | 3,290 | 96.60 | 96.53 |
+
+On the R9700 the new build passed 894 default, 896 Prefill, 50 indexed verification and 196 grouped checks. HIP syntax checks passed for gfx1100, gfx1151 and gfx1200. Only gfx1201 was tested on hardware.
+
+## Investigating link order
+
+We compared two builds of `5765fee8` on the same host. One replaced the matmul object inside the static archive. The other linked the identical object ahead of the archive. All twelve embedded gfx1201 code objects had matching SHA-256 digests as a set. Their order differed. For both builds we used the Prefill preset with a 32K limit and recorded kernel dispatches with `rocprofv3 --kernel-trace --stats`. Use a fresh file for each capture because the engine appends records.
+
+1. Set `IK2_CAPTURE_ATTN_RESIDUALS` and `IK2_CAPTURE_PREFILL_RESIDUALS` to separate paths before starting the engine. Generate 65 tokens greedily on the first 512 tokens of the frozen 8K prompt, then on its first 2,048 tokens. The second request reuses 512 tokens. Do not compare it with an uncached 2K run.
+2. Compare each pair of capture files in record order. Each record contains three native int32 values (zero-based visit, absolute position and width), then that many FP32 values. Each stage yielded 96 records of width 2,304. Compare bytes first, then inspect the first changed row.
+3. Sort the two kernel traces by start timestamp. Compare kernel names and grid and workgroup dimensions, ignoring addresses, IDs and timing. Profiling and synchronizing at each capture make these runs unsuitable for throughput comparisons.
+
+On both prompts, visits 0 through 17 agreed bit for bit at both capture points. The first observed difference was after attention at visit 18, the start of the second pass through the looped core. Maximum absolute differences at that point were 0.000263 and 0.000232. Both runs dispatched 103,244 kernels. All 960 differences in kernel name or launch geometry were FP32 BLAS products. The transposed products used 64×64×32 versus 128×128×8 tiles, and the non-transposed products used 256×128×8 versus 256×64×8 tiles. This includes the products around `loop_gate_mix` and `loop_gate_blend` when message gating starts. Relative bias also uses BLAS earlier, so the first different dispatch precedes the first observed change in the last-token state.
+
+Repeating both runs with `ROCBLAS_USE_HIPBLASLT=0` in the engine environment removed the discrepancy. All 103,371 dispatches matched by name and geometry. Both pairs of capture files matched byte for byte (96 attention and 96 post-layer records), as did both 65-token continuations. The first continuation differed from the original default-backend run. Changing the backend can itself change rounding and greedy output.
+
+This isolates BLAS algorithm selection as a source of divergence. It does not show that link order alone determines the selection. For reproducibility checks on this host, set the variable on **both** processes, use the normal CMake link and take a new reference. Keep the variable out of the shipped presets pending broader performance and quality measurements. All end-to-end attention results above used the default BLAS backend.
