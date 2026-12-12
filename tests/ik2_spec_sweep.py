@@ -45,7 +45,7 @@ def wave(p, multi, inputs, limit):
                        decode_tok_s=(limit - 1) / (now - first[i]), elapsed_s=now - start)
 
 
-def measure(p, args, ids, n, reference):
+def measure(p, args, ids, n, reference, pass_number=1):
     results = []
     elapsed = 0
     for offset in range(0, args.count, n):
@@ -54,7 +54,8 @@ def measure(p, args, ids, n, reference):
         results.extend(sorted(group, key=lambda r: r["index"]))
     actual = [r["ids"] for r in results]
     mismatches = [i for i, seq in enumerate(actual) if reference is not None and seq != reference[i]]
-    print(json.dumps(dict(width=args.width, draft=args.draft, concurrency=n, requests=len(results),
+    print(json.dumps(dict(width=args.width, draft=args.draft, concurrency=n, pass_number=pass_number,
+                          requests=len(results),
                           tokens=args.tokens, draft_width=args.draft_width,
                           aggregate_tok_s=args.tokens * len(results) / elapsed,
                           median_decode_tok_s=median(r["decode_tok_s"] for r in results),
@@ -63,23 +64,35 @@ def measure(p, args, ids, n, reference):
     return actual
 
 
+def levels(width):
+    return [n for n in (1, 2, 4, 8) if n <= width]
+
+
 def references(rows, args):
-    """Use a single-slot baseline for all levels or match a full plain sweep by load."""
-    result = {}
+    """Match passes by load, allowing one baseline pass or a full repeated sweep."""
+    width = None
+    runs = {}
     for ref in rows:
+        if width is None:
+            width = ref["width"]
         n = ref["concurrency"]
-        if (ref["draft"] or ref["width"] not in (1, args.width) or n > ref["width"]
-                or n in result or len(ref["ids"]) != args.count or ref["tokens"] != args.tokens
+        if (ref["draft"] or ref["width"] != width or width not in (1, args.width)
+                or n not in levels(width) or len(ref["ids"]) != args.count or ref["tokens"] != args.tokens
                 or any(len(seq) != args.tokens for seq in ref["ids"])):
             raise ValueError("incompatible reference run")
-        if ref["width"] == 1:
-            if result:
-                raise ValueError("mixed reference widths")
-            return dict.fromkeys((1, 2, 4, 8), ref["ids"])
-        result[n] = ref["ids"]
-    if set(result) != {n for n in (1, 2, 4, 8) if n <= args.width}:
+        passes = runs.setdefault(n, {})
+        # Older logs contain one row per pass in measurement order.
+        number = ref.get("pass_number", len(passes) + 1)
+        if type(number) is not int or not 1 <= number <= args.repeat or number in passes:
+            raise ValueError("invalid or duplicate reference pass")
+        passes[number] = ref["ids"]
+    if not runs or set(runs) != set(levels(width)):
         raise ValueError("incomplete reference sweep")
-    return result
+    single = all(set(passes) == {1} for passes in runs.values())
+    if not single and any(len(passes) != args.repeat for passes in runs.values()):
+        raise ValueError("expected one reference pass or a complete set of passes at each load")
+    return {(n, i): runs[1 if width == 1 else n][1 if single else i]
+            for n in levels(args.width) for i in range(1, args.repeat + 1)}
 
 
 def main():
@@ -126,14 +139,14 @@ def main():
                     break
             else:
                 raise RuntimeError(f"startup failed: {p.wait()}")
-            for n in (1, 2, 4, 8):
-                if n > args.width:
-                    break
-                for _ in range(args.repeat):
+            baseline = None
+            for n in levels(args.width):
+                for i in range(1, args.repeat + 1):
                     list(wave(p, args.width > 1, ids[-n:], 32))
-                    actual = measure(p, args, ids, n, refs.get(n))
-                    if not refs:
-                        refs = dict.fromkeys((1, 2, 4, 8), actual)
+                    reference = refs[n, i] if refs else baseline
+                    actual = measure(p, args, ids, n, reference, i)
+                    if not refs and baseline is None:
+                        baseline = actual
         finally:
             if p.poll() is None:
                 p.stdin.write("QUIT\n")

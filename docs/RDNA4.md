@@ -240,6 +240,12 @@ for slots in 1 8; do
 done
 ```
 
+Each JSONL row records a one-based `pass_number` for its concurrency level.
+With `--repeat`, supply either one reference pass per level to reuse throughout,
+or the same number of passes as the measured run. Repeated references match by
+concurrency and pass. A single-slot reference applies to every concurrency level.
+Older logs without pass numbers use file order within each level.
+
 The native server receives the first eight lesson prompts from `tests/ik2_batch_decode.py`
 at temperature zero with a fixed 128-token output. Before each concurrency level, a
 separate wave generates 32 tokens per slot to warm up the server. Each measured wave
