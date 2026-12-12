@@ -322,7 +322,9 @@ struct Session {
     // TINTERO_QWEN4_PREFIX=1: the tokens of the last text prompt read in full. The model keeps
     // its state at the end of that prompt and at a complete chunk before the end.
     // A zero boundary means only the end can be restored.
+    using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
     struct Prefix {
+        PrefixWindows windows;
         std::vector<int> tokens;
         size_t boundary = 0;
         Vec logits;
@@ -505,6 +507,9 @@ struct Session {
         // A checkpoint can be used later with different penalties. Keep its full last row.
         auto* prompt_candidates = cache || (dump_path && *dump_path) ? nullptr : compact;
         using Point = GpuModel::PrefixPoint;
+        const size_t window_limit = cache && rid.empty() && !live_lora && images.empty() && !gpu_model->has_dflash()
+            ? env_int("TINTERO_QWEN4_PREFIX_WINDOWS", 0, 16) : 0;
+        PrefixWindows windows;
         size_t reused = 0;
         Vec logits;
         const size_t shared = cache &&
@@ -530,6 +535,14 @@ struct Session {
             // pools below either point are still those of the shared tokens.
             const bool from_end = shared && shared == prefix.tokens.size() && shared % chunk_sz == 0;
             const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary && total > prefix.boundary;
+            // A window needs the same live KV rows as the two device checkpoints.
+            // Keep earlier windows only while their entire prefix remains shared.
+            if (window_limit && prefix.images.empty()) {
+                windows = std::move(prefix.windows);
+                windows.erase(windows.upper_bound(std::min(shared, total - 1)), windows.end());
+            }
+            const bool from_window = !from_end && !windows.empty() &&
+                                     (!from_boundary || windows.rbegin()->first > prefix.boundary);
             // Reading on overwrites KV rows and both saved states. Forget the old prompt first,
             // so a request that fails or is cancelled part-way leaves nothing to restore.
             if (archive && (from_end || from_boundary) && resident_prefix != variant)
@@ -537,7 +550,10 @@ struct Session {
             resident_prefix.reset();
             prefix = {};
             if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
-            else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
+            else if (from_window) {
+                const auto& [position, data] = *windows.rbegin();
+                reused = gpu_model->restore_window_state(static_cast<int>(position), data);
+            } else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
             else {
                 if (!rid.empty()) gpu_model->forget_prefix();
                 reset_model();
@@ -556,6 +572,10 @@ struct Session {
             size_t read = reused;
             for (size_t off = reused; off < total && !stop; off += step_w) {
                 if (live_lora) select_lora(req.lora_generation);
+                if (window_limit && off && off % chunk_sz == 0 && !windows.count(off)) {
+                    while (windows.size() >= window_limit) windows.erase(windows.begin());
+                    windows.emplace(off, gpu_model->save_window_state(static_cast<int>(off)));
+                }
                 if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
                 const size_t n = std::min(step_w, total - off);
                 const bool is_last = (off + n == total);
@@ -574,6 +594,7 @@ struct Session {
             if (stream && reused == total) write_line("PP", rid, "%zu %zu 0 0 %zu", total, total, reused);
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
+                prefix.windows = std::move(windows);
                 prefix.tokens = req.prompt;
                 prefix_ablate = req.ablate;
                 prefix_lora_generation = req.lora_generation;

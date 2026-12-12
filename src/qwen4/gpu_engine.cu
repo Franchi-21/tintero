@@ -13319,7 +13319,41 @@ struct GpuModel::Impl {
         if (state.position < 0) throw std::logic_error("Qwen4 GPU: no saved prefix to restore");
         ensure_kv_capacity(state.position);
         copy_prefix(state.data, false);
-        pos = state.position;
+        return resume_prefix(state.position);
+    }
+
+    std::vector<uint8_t> save_window_state(int position) {
+        if (position != pos || combine_pending || verifying || !mtp_backlog.empty())
+            throw std::logic_error("Qwen4 GPU: invalid prefix window boundary");
+        std::vector<uint8_t> data(prefix_state_bytes());
+        size_t offset = 0;
+        prefix_buffers([&](void* live, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(data.data() + offset, live, bytes, cudaMemcpyDeviceToHost, stream),
+                       "save prefix window");
+            offset += bytes;
+        });
+        check_cuda(cudaStreamSynchronize(stream), "finish saving prefix window");
+        return data;
+    }
+
+    int restore_window_state(int position, const std::vector<uint8_t>& data) {
+        if (position <= 0 || position > pos || data.size() != prefix_state_bytes())
+            throw std::logic_error("Qwen4 GPU: invalid prefix window state");
+        ensure_kv_capacity(position);
+        size_t offset = 0;
+        prefix_buffers([&](void* live, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(live, data.data() + offset, bytes, cudaMemcpyHostToDevice, stream),
+                       "restore prefix window");
+            offset += bytes;
+        });
+        check_cuda(cudaStreamSynchronize(stream), "finish restoring prefix window");
+        return resume_prefix(position);
+    }
+
+    int resume_prefix(int position) {
+        pos = position;
         d_pos_dirty = true;
         combine_pending = false;
         invalidate_hidden_cache();
@@ -20508,6 +20542,10 @@ bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr !
 void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
+std::vector<uint8_t> GpuModel::save_window_state(int position) { return impl_->save_window_state(position); }
+int GpuModel::restore_window_state(int position, const std::vector<uint8_t>& data) {
+    return impl_->restore_window_state(position, data);
+}
 size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(boundary); }
 GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
 void GpuModel::import_prefix(const PrefixSnapshot& snapshot) { impl_->import_prefix(snapshot); }

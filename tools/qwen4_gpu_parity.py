@@ -1033,6 +1033,39 @@ def test_prefix_fork(engine, model, tmp, draft):
                           cold, warm)
 
 
+def test_prefix_windows(engine, model, tmp, draft):
+    """Reuse the latest surviving whole window without replaying a stale edited suffix."""
+    c = 40
+    original = [(7 * i + 3) % 120 for i in range(7 * c + 3)]
+
+    def edit(prompt, at):
+        result = prompt.copy()
+        result[at] = (result[at] + 1) % 120
+        return result
+
+    first = edit(original, 5 * c + 1)
+    second = edit(first, 4 * c)
+    steps = [
+        ("cold", original, 0),
+        ("edit in window", first, 5 * c),
+        ("edit at boundary", second, 4 * c),
+        ("repeat", second, len(second)),
+        ("reuse rebuilt state", edit(second, 6 * c + 2), 6 * c),
+        ("revert middle edit", original, 4 * c),
+        ("older than retained windows", edit(original, 3 * c + 1), 0),
+        ("truncate at window", original[:5 * c], 0),
+        ("extend from prompt end", original, 5 * c),
+        ("truncate without logits at cut", original[:6 * c], 5 * c),
+        ("new prompt", edit(original, 0), 0),
+    ]
+    lines = [request_line(prompt) for _, prompt, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW="0",
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="4")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("host windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
+
+
 def test_verify_decode_math(engine, model, tmp, draft, label):
     """Compare cached greedy verification directly with GPU single-token decoding."""
     prompts = [[1, 5, 17, 42, 99, 3], [(i * 7 + 3) % 120 for i in range(40)]]
@@ -1891,6 +1924,8 @@ def main():
             print(f"[{'PASS' if ok else 'FAIL'}] {label} window vs chunked prefill")
             all_ok &= ok
 
+        if not test_prefix_windows(engine, split1, tmp, draft):
+            all_ok = False
         if not test_prefix_fork(engine, split1, tmp, draft):
             all_ok = False
 

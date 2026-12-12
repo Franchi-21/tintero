@@ -34,5 +34,39 @@ class EditChecks(unittest.TestCase):
                 self.assertFalse(bench.edit_metrics(changed, prefix)["edit_file_present"])
 
 
+class WorkspaceChecks(unittest.TestCase):
+    def test_only_final_answer_counts(self):
+        expected = {"MAX_RETRIES": 731, "PAGE_LIMIT": 482, "FLUSH_MS": 147}
+        answer = '{"MAX_RETRIES": 731, "PAGE_LIMIT": 482, "FLUSH_MS": 147}'
+        self.assertTrue(bench.workspace_correct("</think>" + answer + "<|im_end|>", expected))
+        for text in (answer, answer + "</think>Done", "</think>" + answer.replace("147", "963"),
+                     "</think>" + answer.replace("147", "147.0")):
+            self.assertFalse(bench.workspace_correct(text, expected))
+
+    def test_edits_preserve_prefix_and_length(self):
+        class Tokenizer:
+            def encode(self, text, **kwargs):
+                return list(text.encode())
+
+        class Template:
+            def render(self, messages, **kwargs):
+                return messages[-1]["content"] + "<think>"
+
+            def opens_thinking(self, text):
+                return text.endswith("<think>")
+
+        with patch.object(bench, "bench_frontend", return_value=(Tokenizer(), Template())):
+            revisions = list(bench.rust_workspace(None, 32768))
+        self.assertEqual(len(revisions), 5)
+        for ids, expected in revisions:
+            self.assertEqual(len(ids), 32768)
+            for name, value in expected.items():
+                self.assertIn(f"const {name}: usize = {value};".encode(), bytes(ids))
+        for (old, _), (new, _), depth in zip(revisions, revisions[1:], (90, 50, 10, 90)):
+            first = bench.first_mismatch(old, new) - 1
+            self.assertLessEqual(32768 * depth // 100, first)
+            self.assertLess(first, 32768 * depth // 100 + 100)
+
+
 if __name__ == "__main__":
     unittest.main()

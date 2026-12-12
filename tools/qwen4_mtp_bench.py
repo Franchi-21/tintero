@@ -48,13 +48,16 @@ def first_mismatch(reference, tokens):
     return None
 
 
-def run(args, prompts, steps, threshold, reference, edit_checks=None):
+def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None):
     env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
                TINTERO_QWEN4_PREFIX=str(int(args.prefix)), TINTERO_QWEN4_SUFFIX_DRAFT=str(int(args.suffix_first or args.suffix_after)),
                TINTERO_QWEN4_SUFFIX_FIRST=str(int(args.suffix_first)),
                TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1")
+    if workspaces and not steps:
+        env["TINTERO_QWEN4_PREFIX_WINDOWS"] = "0"
+        env["TINTERO_QWEN4_PREFIX_FORK"] = "0"
     suffix_cap = getattr(args, "suffix_cap", None) or 7
     if args.suffix_first:
         env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = str(suffix_cap - 1)
@@ -93,6 +96,10 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None):
                     if edit_checks and name in edit_checks:
                         tokenizer, prefix = edit_checks[name]
                         result.update(edit_metrics(tokenizer.decode(result["tokens"]), prefix))
+                    if workspaces and name in workspaces:
+                        text = bench_frontend(args.model)[0].decode(result["tokens"])
+                        result["workspace_correct"] = workspace_correct(text, workspaces[name])
+                        ok &= result["workspace_correct"]
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
                                           stop_tokens=args.stop_token, serial_verify=args.serial_verify,
                                           sampled=args.sampled, seed=args.seed,
@@ -237,6 +244,59 @@ def agent_prompt(model, length):
     return head + logs[:room] + tail
 
 
+def rust_workspace(model, length):
+    """Change one constant per request in a workspace with files at 10%, 50% and 90%."""
+    tokenizer, template = bench_frontend(model)
+    command = {"name": "read_workspace", "arguments": {}}
+    tools = [{"type": "function", "function": {
+        "name": command["name"], "description": "Read repository files and logs.",
+        "parameters": {"type": "object", "properties": {}},
+    }}]
+    marker = "__RUST_FILES__"
+    messages = [
+        {"role": "user", "content": "Look up three Rust constants in this repository. Return exactly one JSON "
+         "object with integer values for MAX_RETRIES, PAGE_LIMIT and FLUSH_MS, in that order. No explanation."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"type": "function", "id": "read_1", "function": command}]},
+        {"role": "tool", "tool_call_id": "read_1", "content": f"$ cargo test --workspace\n{marker}\ntest result: ok.\n"},
+    ]
+    text = template.render(messages, tools=tools, enable_thinking=True)
+    if not template.opens_thinking(text) or text.count(marker) != 1:
+        raise ValueError("the GGUF chat template must include the tool result and open <think>")
+    head, tail = [tokenizer.encode(part, parse_special=True) for part in text.split(marker)]
+    filler = []
+    i = 0
+    while len(filler) < length:
+        filler.extend(tokenizer.encode(f"test suite_{i // 100}::batch_{i}::test_roundtrip ... ok\n"))
+        i += 1
+    names = ("MAX_RETRIES", "PAGE_LIMIT", "FLUSH_MS")
+    files = ("network", "storage", "telemetry")
+    versions = [(731, 482, 963), (731, 482, 147), (731, 258, 147), (395, 258, 147), (395, 258, 963)]
+    for values in versions:
+        ids = head.copy()
+        offset = 0
+        for depth, name, path, value in zip((10, 50, 90), names, files, values):
+            gap = length * depth // 100 - len(ids)
+            if gap < 0:
+                raise ValueError("workspace too short for the requested file positions")
+            ids.extend(filler[offset:offset + gap])
+            offset += gap
+            ids.extend(tokenizer.encode(f"\n$ cat src/{path}.rs\npub const {name}: usize = {value};\n$ cargo test --workspace\n"))
+        gap = length - len(tail) - len(ids)
+        if gap < 0:
+            raise ValueError("workspace too short for the tool result")
+        yield ids + filler[offset:offset + gap] + tail, dict(zip(names, values))
+
+
+def workspace_correct(text, expected):
+    answer = text.partition("</think>")[2].removesuffix("<|im_end|>").strip()
+    try:
+        actual = json.loads(answer)
+    except ValueError:
+        return False
+    return actual == expected and list(actual) == list(expected) and all(type(v) is int for v in actual.values())
+
+
 def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80]):
     """Build an exact-length source-editing prompt from the model's own tokenizer."""
     tokenizer, _ = bench_frontend(model)
@@ -277,6 +337,7 @@ def main():
                         help="maximum suffix proposals with --suffix-first (default 7)")
     parser.add_argument("--prefix", action="store_true", help="enable prompt caching and report reused tokens")
     parser.add_argument("--code-suite", action="store_true", help="include four code completions and two coding chats")
+    parser.add_argument("--workspace-tokens", type=int, help="check five successive Rust workspace revisions")
     parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
     parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
     parser.add_argument("--edit-line-prefix", action="store_true",
@@ -286,8 +347,8 @@ def main():
     args = parser.parse_args()
     if any(token < 0 for token in args.stop_token):
         parser.error("stop token IDs must be nonnegative")
-    if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None:
-        parser.error("provide a prompt file, --code-suite, --edit-tokens or --agent-tokens")
+    if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None and args.workspace_tokens is None:
+        parser.error("provide a prompt file, --code-suite, --edit-tokens, --agent-tokens or --workspace-tokens")
     if args.edit_line_prefix and args.edit_tokens is None:
         parser.error("--edit-line-prefix requires --edit-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
@@ -328,11 +389,22 @@ def main():
             parser.error(str(exc))
         edit_checks[f"agent-edit-{len(ids)}"] = (bench_frontend(args.model)[0], None)
         prompts[f"agent-edit-{len(ids)}"] = ",".join(map(str, ids))
+    workspaces = {}
+    if args.workspace_tokens is not None:
+        if not 0 < args.workspace_tokens <= args.context - args.length:
+            parser.error("workspace and output must fit the context")
+        try:
+            for i, (ids, expected) in enumerate(rust_workspace(args.model, args.workspace_tokens)):
+                name = f"rust-workspace-{len(ids)}-{i}"
+                prompts[name] = ",".join(map(str, ids))
+                workspaces[name] = expected
+        except ValueError as exc:
+            parser.error(str(exc))
     reference = {}
-    ok = run(args, prompts, 0, 0, reference, edit_checks)
+    ok = run(args, prompts, 0, 0, reference, edit_checks, workspaces)
     for steps in args.steps:
         for threshold in args.min_p:
-            ok &= run(args, prompts, steps, threshold, reference, edit_checks)
+            ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces)
     return 0 if ok else 1
 
 
