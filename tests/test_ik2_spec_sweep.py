@@ -16,10 +16,11 @@ class SweepTests(unittest.TestCase):
     def test_interleaved(self):
         p = server("PP 1 1 1\nT 2 7\nT 1 3\nT 2 8\nDONE 2 2 1 0 0 length\n"
                    "T 1 4\nDONE 1 2 1 0 0 length\n")
-        args = SimpleNamespace(tokens=2, width=8, count=2, draft="mtp")
+        args = SimpleNamespace(tokens=2, width=8, count=2, draft="mtp", draft_width=5)
         with patch("ik2_spec_sweep.perf_counter", side_effect=range(8)), patch("sys.stdout", new=io.StringIO()) as out:
             measure(p, args, [[12], [13]], 2, [[3, 4], [7, 9]])
         row = json.loads(out.getvalue())
+        self.assertEqual(row["draft_width"], 5)
         self.assertEqual(row["mismatches"], [1])
         self.assertEqual(row["ids"], [[3, 4], [7, 8]])
         self.assertEqual(row["aggregate_tok_s"], 4 / 7)

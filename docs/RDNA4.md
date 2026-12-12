@@ -294,3 +294,67 @@ Keep the existing defaults. Choose plain batching for aggregate throughput on th
 workload. Evaluate dedicated DFlash2 separately when single-stream speed matters and
 a change in greedy output is acceptable. Eight active requests contribute just one
 timed wave, so repeat on representative traffic before sizing a deployment.
+
+### gfx1201 grouped verification
+
+A fixed-width DFlash2 trace with a 128-token prompt and 49 generated tokens showed
+that IQ4_NL and Q8_0 grouped gate/up and down projections accounted for about 49%
+of summed GPU kernel time from the first grouped gate/up dispatch onward. We used
+`rocprofv3 --kernel-trace --stats` only to locate the cost. The timed runs below
+had profiling disabled.
+
+On gfx1201 the grouped block kernels now specialize on the 2,304 × 1,152 expert
+shape. A wave processing one or two picks can use the actual count as a compile-time
+constant even when the verification window is wider. Larger groups retain their
+runtime count. This keeps the original lane assignment, FP16 inputs, dot products,
+reduction order and SwiGLU. The indexed multi-slot path and preset defaults are
+unchanged.
+
+To reproduce, build the target at `00ccbb12` and the candidate separately. From
+the candidate checkout, run the following for each executable with the same model,
+tokenizer and environment. Use a fresh process for each configuration.
+
+```bash
+for mode in fixed adaptive; do
+    set --
+    if [ "$mode" = fixed ]; then set -- --draft-width 5; fi
+    python3 tests/ik2_spec_sweep.py --engine "$ENGINE" --repeat 3 "$@" \
+        --preset docs/inkling2-mini/ik2-mini-gfx1201-prefill.json \
+        --draft models/dflash2/model.safetensors \
+        >"$LABEL-$mode.jsonl" 2>"$LABEL-$mode.log"
+done
+```
+
+Set `ENGINE` to the executable path and `LABEL` to a unique output prefix. Compare
+the `ids` arrays across builds directly. Without a reference file, the script checks
+subsequent passes against the first pass within each process. For each pass, sum
+`verify_ms` across modes of the eight 128-token records, excluding the 32-token
+warmup. The table reports medians across three passes with one slot. Each pass
+uses the same eight prompts and 1,024 generated tokens described above.
+
+| Mode | Build | Decode tok/s | Aggregate tok/s | TTFT ms |
+|---|---|---:|---:|---:|
+| Fixed 5 | Baseline | 102.47 | 91.60 | 169.9 |
+| Fixed 5 | Specialized | 106.92 | 95.38 | 165.3 |
+| Adaptive | Baseline | 112.28 | 100.17 | 165.8 |
+| Adaptive | Specialized | 118.57 | 104.17 | 166.5 |
+
+At width five both builds ran 388 verification windows per pass. Median total
+verification time fell from 8,745 to 8,317 ms (4.9%). All 3,072 generated IDs
+matched across the three paired passes. An earlier baseline with a paused GPU test
+process still resident gave similar decode (102.35 tok/s) and verification time
+(8,741 ms), but a lower TTFT (104.3 ms) and higher aggregate rate (95.96 tok/s).
+The table uses the isolated rerun. The cause of the TTFT difference is unresolved.
+
+Adaptive decode increased 5.6% and aggregate throughput increased 4.0%. The three
+decode medians were 114.73, 112.28 and 112.09 before, then 115.70, 120.55 and
+118.57 after. Timing feeds back into the controller. Even the baseline changed
+four of eight greedy continuations between its first and second passes. Comparing
+pass pairs across builds, 3/8, 3/8 and 4/8 continuations matched exactly. Use a
+fixed window for a controlled parity check. These tests do not measure answer quality.
+
+The R9700 passed 918 default and 920 Prefill kernel checks and all 220 grouped
+checks. The grouped test now covers distinct and repeated picks for both weight
+formats at the model dimensions. A separate synthetic comparison over window sizes
+1–8 produced byte-identical hidden and down outputs. HIP syntax checks passed for
+gfx1100, gfx1151 and gfx1200. Only gfx1201 ran on hardware.

@@ -55,7 +55,8 @@ def measure(p, args, ids, n, reference):
     actual = [r["ids"] for r in results]
     mismatches = [i for i, seq in enumerate(actual) if reference is not None and seq != reference[i]]
     print(json.dumps(dict(width=args.width, draft=args.draft, concurrency=n, requests=len(results),
-                          tokens=args.tokens, aggregate_tok_s=args.tokens * len(results) / elapsed,
+                          tokens=args.tokens, draft_width=args.draft_width,
+                          aggregate_tok_s=args.tokens * len(results) / elapsed,
                           median_decode_tok_s=median(r["decode_tok_s"] for r in results),
                           median_ttft_ms=median(r["ttft_ms"] for r in results),
                           mismatches=mismatches if reference is not None else None, ids=actual)), flush=True)
@@ -86,11 +87,18 @@ def main():
     parser.add_argument("--engine", required=True)
     parser.add_argument("--preset", type=Path, required=True)
     parser.add_argument("--draft")
+    parser.add_argument("--repeat", type=int, default=1, help="timed passes per load, each with a fresh warmup")
+    parser.add_argument("--draft-width", type=int, choices=range(2, 9),
+                        help="fix the verification window and disable adaptation")
     parser.add_argument("--width", type=int, default=1)
     parser.add_argument("--count", type=int, default=8)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--reference", type=Path, help="plain JSONL run with one slot or the same slot count")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    if args.draft_width and not args.draft:
+        parser.error("--draft-width requires --draft")
     cfg = json.loads(args.preset.read_text())
     ids = prompts(cfg["tokenizer"])
     if (args.width not in (1, 2, 4, 8) or not args.width <= args.count <= len(ids)
@@ -102,6 +110,8 @@ def main():
             refs = references(map(json.loads, f), args)
     env = {k: v for k, v in os.environ.items() if not k.startswith("IK2_")}
     env.update(cfg["env"], IK2_BATCH=str(args.width), TINTERO_SPEC_METRICS="1")
+    if args.draft_width:
+        env.update(IK2_DRAFT_ADAPT="0", IK2_DRAFT_WIDTH=str(args.draft_width))
     cmd = [args.engine, "--serve", *cfg["args"]]
     if "--draft" in cmd:
         parser.error("use a target-only preset and supply --draft separately")
@@ -119,10 +129,11 @@ def main():
             for n in (1, 2, 4, 8):
                 if n > args.width:
                     break
-                list(wave(p, args.width > 1, ids[-n:], 32))
-                actual = measure(p, args, ids, n, refs.get(n))
-                if not refs:
-                    refs = dict.fromkeys((1, 2, 4, 8), actual)
+                for _ in range(args.repeat):
+                    list(wave(p, args.width > 1, ids[-n:], 32))
+                    actual = measure(p, args, ids, n, refs.get(n))
+                    if not refs:
+                        refs = dict.fromkeys((1, 2, 4, 8), actual)
         finally:
             if p.poll() is None:
                 p.stdin.write("QUIT\n")

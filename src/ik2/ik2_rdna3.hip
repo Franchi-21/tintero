@@ -1075,16 +1075,15 @@ struct BlockDot8 {
 
 // Grouped block-verify 32-weight block (Q8_0 / IQ4_NL) gate/up + SwiGLU.
 template <int Type, int MaxT>
-__global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
-                                         const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
-                                         int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
-                                         const float* __restrict__ su, float gcap, float ucap,
-                                         uint16_t* __restrict__ h) {
+__device__ __forceinline__ void block_gu_32(const uint8_t* const* __restrict__ blob, int ng,
+                                            const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
+                                            int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
+                                            const float* __restrict__ su, float gcap, float ucap,
+                                            uint16_t* __restrict__ h) {
     static_assert(Type == kQ8_0 || Type == kIQ4_NL);
     constexpr int warps = 4;
     constexpr int kBlkBytes = Type == kIQ4_NL ? 18 : 34;
-    const int g = blockIdx.y, ng = n[g];
-    if (ng <= 0) return;
+    const int g = blockIdx.y;
     const int r = blockIdx.x * warps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31, word = lane & 3;
     if (r >= F) return;
@@ -1163,16 +1162,35 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
     }
 }
 
+template <int Type, int MaxT>
+__global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
+                                         const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
+                                         int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
+                                         const float* __restrict__ su, float gcap, float ucap,
+                                         uint16_t* __restrict__ h) {
+    const int ng = n[blockIdx.y];
+    if (ng <= 0) return;
+#if defined(__gfx1201__)
+    // Specialize on the actual pick count so small groups skip the per-token bounds checks.
+    if (C == 2304 && F == 1152) {
+        if (ng == 1) block_gu_32<Type, 1>(blob, 1, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        else if (ng == 2) block_gu_32<Type, 2>(blob, 2, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        else block_gu_32<Type, MaxT>(blob, ng, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        return;
+    }
+#endif
+    block_gu_32<Type, MaxT>(blob, ng, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h);
+}
+
 // Grouped block-verify 32-weight block (Q8_0 / IQ4_NL) down projection.
 template <int Type, int MaxT>
-__global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
-                                           const int* __restrict__ row, size_t off_down, int C, int F,
-                                           const uint16_t* __restrict__ h, float* __restrict__ y) {
+__device__ __forceinline__ void block_down_32(const uint8_t* const* __restrict__ blob, int ng,
+                                              const int* __restrict__ row, size_t off_down, int C, int F,
+                                              const uint16_t* __restrict__ h, float* __restrict__ y) {
     static_assert(Type == kQ8_0 || Type == kIQ4_NL);
     constexpr int warps = 4;
     constexpr int kBlkBytes = Type == kIQ4_NL ? 18 : 34;
-    const int g = blockIdx.y, ng = n[g];
-    if (ng <= 0) return;
+    const int g = blockIdx.y;
     const int r = blockIdx.x * warps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31, word = lane & 3;
     if (r >= C) return;
@@ -1213,6 +1231,23 @@ __global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ bl
         const float v = wsum32(acc[t]);
         if (lane == 0) y[(size_t)rg[t] * C + r] = v;
     }
+}
+
+template <int Type, int MaxT>
+__global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
+                                           const int* __restrict__ row, size_t off_down, int C, int F,
+                                           const uint16_t* __restrict__ h, float* __restrict__ y) {
+    const int ng = n[blockIdx.y];
+    if (ng <= 0) return;
+#if defined(__gfx1201__)
+    if (C == 2304 && F == 1152) {
+        if (ng == 1) block_down_32<Type, 1>(blob, 1, row, off_down, 2304, 1152, h, y);
+        else if (ng == 2) block_down_32<Type, 2>(blob, 2, row, off_down, 2304, 1152, h, y);
+        else block_down_32<Type, MaxT>(blob, ng, row, off_down, 2304, 1152, h, y);
+        return;
+    }
+#endif
+    block_down_32<Type, MaxT>(blob, ng, row, off_down, C, F, h, y);
 }
 
 }  // namespace
