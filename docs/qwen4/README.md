@@ -226,6 +226,16 @@ python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial
 
 On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verification reference for 24 responses of 256 tokens each. The four sampled prompts covered Python, English prose, Spanish and Rust. The Python and English prompts also ran greedy. DFlash2 with three and five proposals matched on greedy requests. For sampling, coupling matched all 16 fast-mode responses tested, with a speed cost on prose. The uncoupled sampler matched none of 32 sampled responses. On the first 60 teacher-forced positions after the initial output of each of four prompts, verification widths 2, 4 and 6 gave identical full logits. Mean KL divergence from the original single-row distribution to the fast distribution was 0.00392 nats per position. Ten of 240 positions changed the top candidate.
 
+#### Generating code from scratch
+
+Use `--code-suite` to run four source completions (Python, Rust, TypeScript and C++) followed by two chat requests (Go and Python). The chat prompts use the GGUF template with thinking enabled. The benchmark checks token agreement and reports timings. It does not execute generated code or score task completion.
+
+```sh
+python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --code-suite --length 256 --repeat 2
+```
+
+Compare equal seeds and prompt order. The second pass measures warm execution without prefix reuse. Run a second seed with `--seed 73` to check sensitivity to the generated sequence.
+
 #### DFlash2 prefill with offloaded experts
 
 Set `TINTERO_QWEN4_DFLASH_PREFILL_WINDOW=1` to reuse expert uploads across several target chunks. The engine saves the target activations needed to rebuild the draft KV ring, starting at the first whole chunk that overlaps the draft sliding window. For five taps of width 2,048 and a 2,048-token ring, a full 8,192-token window with 1,024-token chunks needs 80 MiB of temporary storage. A partial window can require one more chunk. The engine splits a window at a prefix checkpoint to save the ring at the correct position.

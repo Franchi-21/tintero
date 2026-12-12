@@ -138,6 +138,40 @@ def report(inputs, threshold, output):
 """
 
 
+def code_prompts(model):
+    """Four source continuations and two coding requests using the model's chat template."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from serve.server import gguf_frontend
+
+    tokenizer, template = gguf_frontend(model)
+
+    def chat(text):
+        prompt = template.render([{"role": "user", "content": text}], enable_thinking=True)
+        return tokenizer.encode(prompt, parse_special=True)
+
+    return {
+        "python": tokenizer.encode(
+            'def merge_sorted_intervals(intervals):\n'
+            '    """Merge overlapping intervals and return a sorted list."""\n    '),
+        "rust": tokenizer.encode("fn longest_common_prefix(words: &[String]) -> String {\n    "),
+        "typescript": tokenizer.encode(
+            "// Implement a generic asynchronous work queue with bounded concurrency, "
+            "per-item cancellation and an ordered result list. Include tests.\n"
+            "export class WorkQueue<T, R> {\n"
+            "    private readonly concurrency: number;\n"
+            "    constructor(concurrency: number) {\n"),
+        "cpp": tokenizer.encode(
+            "// Implement a weighted LRU cache with eviction by total byte size and constant-time lookups. "
+            "Include a usage example and tests.\n"
+            "#include <list>\n#include <unordered_map>\n#include <string>\n"
+            "template <typename Key, typename Value>\nclass WeightedLRU {\npublic:\n"),
+        "go": chat("Write a Go package for merging sorted iterators with a heap. Return errors, "
+                   "handle empty input and provide table-driven unit tests. Give complete code."),
+        "pychat": chat("Implement a Python CSV aggregator. For each product and UTC hour, report median "
+                       "and p95 order size. Handle malformed rows and include pytest tests. Return a full module."),
+    }
+
+
 def agent_prompt(model, length):
     """Render a coding turn with a tool result, test logs and a file to edit."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -213,13 +247,14 @@ def main():
     suffix.add_argument("--suffix-after", action="store_true", help="extend one MTP proposal with up to two suffix tokens")
     suffix.add_argument("--suffix-first", action="store_true", help="try up to seven matches before chaining MTP")
     parser.add_argument("--prefix", action="store_true", help="enable prompt caching and report reused tokens")
+    parser.add_argument("--code-suite", action="store_true", help="include four code completions and two coding chats")
     parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
     parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
     parser.add_argument("--serial-verify", action="store_true",
                         help="advance one token at a time using the multi-row verification arithmetic")
     args = parser.parse_args()
-    if not args.prompts and args.edit_tokens is None and args.agent_tokens is None:
-        parser.error("provide a prompt file, --edit-tokens or --agent-tokens")
+    if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None:
+        parser.error("provide a prompt file, --code-suite, --edit-tokens or --agent-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
         parser.error("edit prompt and output must fit the context")
     if (args.suffix_first or args.suffix_after) and args.dflash:
@@ -232,6 +267,11 @@ def main():
         if len(ids) + args.length > args.context or min(ids) < 0:
             parser.error(f"invalid token or context exceeded in {path}")
         prompts[str(path)] = ",".join(map(str, ids))
+    if args.code_suite:
+        for name, ids in code_prompts(args.model).items():
+            if len(ids) + args.length > args.context:
+                parser.error(f"code prompt {name} and output must fit the context")
+            prompts[f"code-{name}"] = ",".join(map(str, ids))
     if args.edit_tokens is not None:
         try:
             ids = edit_prompt(args.model, args.edit_tokens)
