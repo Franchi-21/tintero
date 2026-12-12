@@ -1,0 +1,135 @@
+"""Measure native Inkling throughput and greedy token parity with one model load per profile."""
+import argparse
+import json
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+from time import perf_counter
+
+from ik2_batch_decode import prompts
+
+
+def wave(p, multi, inputs, limit):
+    """Submit one simultaneous wave and wait for every request before reusing IDs."""
+    tokens = [[] for _ in inputs]
+    first = {}
+    pending = set(range(len(inputs)))
+    start = perf_counter()
+    for i, ids in enumerate(inputs):
+        tag = f" rid={i+1}" if multi else ""
+        p.stdin.write(f"GEN {limit} temperature=0{tag} " + ",".join(map(str, ids)) + "\n")
+    p.stdin.flush()
+    while pending:
+        line = p.stdout.readline()
+        now = perf_counter()
+        if not line:
+            raise RuntimeError(f"server exited: {p.wait()}")
+        fields = line.split()
+        if not fields or fields[0] == "PP":
+            continue
+        if fields[0] not in ("T", "DONE"):
+            raise RuntimeError(line)
+        i = int(fields[1]) - 1 if multi else 0
+        data = fields[2:] if multi else fields[1:]
+        if i not in pending:
+            raise RuntimeError(line)
+        if fields[0] == "T":
+            first.setdefault(i, now)
+            tokens[i].append(int(data[0]))
+        else:
+            if len(tokens[i]) != int(data[0]) or len(tokens[i]) != limit or data[4] != "length":
+                raise RuntimeError(f"incomplete generation: {line}")
+            pending.remove(i)
+            yield dict(index=i, ids=tokens[i], ttft_ms=1000 * (first[i] - start),
+                       decode_tok_s=(limit - 1) / (now - first[i]), elapsed_s=now - start)
+
+
+def measure(p, args, ids, n, reference):
+    results = []
+    elapsed = 0
+    for offset in range(0, args.count, n):
+        group = list(wave(p, args.width > 1, ids[offset:offset+n], args.tokens))
+        elapsed += max(r["elapsed_s"] for r in group)
+        results.extend(sorted(group, key=lambda r: r["index"]))
+    actual = [r["ids"] for r in results]
+    mismatches = [i for i, seq in enumerate(actual) if reference is not None and seq != reference[i]]
+    print(json.dumps(dict(width=args.width, draft=args.draft, concurrency=n, requests=len(results),
+                          tokens=args.tokens, aggregate_tok_s=args.tokens * len(results) / elapsed,
+                          median_decode_tok_s=median(r["decode_tok_s"] for r in results),
+                          median_ttft_ms=median(r["ttft_ms"] for r in results),
+                          mismatches=mismatches if reference is not None else None, ids=actual)), flush=True)
+    return actual
+
+
+def references(rows, args):
+    """Use a single-slot baseline for all levels or match a full plain sweep by load."""
+    result = {}
+    for ref in rows:
+        n = ref["concurrency"]
+        if (ref["draft"] or ref["width"] not in (1, args.width) or n > ref["width"]
+                or n in result or len(ref["ids"]) != args.count or ref["tokens"] != args.tokens
+                or any(len(seq) != args.tokens for seq in ref["ids"])):
+            raise ValueError("incompatible reference run")
+        if ref["width"] == 1:
+            if result:
+                raise ValueError("mixed reference widths")
+            return dict.fromkeys((1, 2, 4, 8), ref["ids"])
+        result[n] = ref["ids"]
+    if set(result) != {n for n in (1, 2, 4, 8) if n <= args.width}:
+        raise ValueError("incomplete reference sweep")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", required=True)
+    parser.add_argument("--preset", type=Path, required=True)
+    parser.add_argument("--draft")
+    parser.add_argument("--width", type=int, default=1)
+    parser.add_argument("--count", type=int, default=8)
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--reference", type=Path, help="plain JSONL run with one slot or the same slot count")
+    args = parser.parse_args()
+    cfg = json.loads(args.preset.read_text())
+    ids = prompts(cfg["tokenizer"])
+    if (args.width not in (1, 2, 4, 8) or not args.width <= args.count <= len(ids)
+            or args.count % args.width or args.tokens < 2):
+        parser.error("use 1/2/4/8 slots, a positive multiple of slots up to 32 prompts and >=2 tokens")
+    refs = {}
+    if args.reference:
+        with args.reference.open() as f:
+            refs = references(map(json.loads, f), args)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("IK2_")}
+    env.update(cfg["env"], IK2_BATCH=str(args.width), TINTERO_SPEC_METRICS="1")
+    cmd = [args.engine, "--serve", *cfg["args"]]
+    if "--draft" in cmd:
+        parser.error("use a target-only preset and supply --draft separately")
+    if args.draft:
+        cmd.extend(["--draft", args.draft])
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True) as p:
+        try:
+            for line in p.stdout:
+                if line.startswith("READY "):
+                    if (f"multi={args.width}" in line.split()) != (args.width > 1):
+                        raise RuntimeError(line)
+                    break
+            else:
+                raise RuntimeError(f"startup failed: {p.wait()}")
+            for n in (1, 2, 4, 8):
+                if n > args.width:
+                    break
+                list(wave(p, args.width > 1, ids[-n:], 32))
+                actual = measure(p, args, ids, n, refs.get(n))
+                if not refs:
+                    refs = dict.fromkeys((1, 2, 4, 8), actual)
+        finally:
+            if p.poll() is None:
+                p.stdin.write("QUIT\n")
+                p.stdin.close()
+        if p.wait():
+            raise RuntimeError(f"engine exited: {p.returncode}")
+
+
+if __name__ == "__main__":
+    main()

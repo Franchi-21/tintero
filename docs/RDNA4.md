@@ -218,3 +218,79 @@ On both prompts, visits 0 through 17 agreed bit for bit at both capture points. 
 Repeating both runs with `ROCBLAS_USE_HIPBLASLT=0` in the engine environment removed the discrepancy. All 103,371 dispatches matched by name and geometry. Both pairs of capture files matched byte for byte (96 attention and 96 post-layer records), as did both 65-token continuations. The first continuation differed from the original default-backend run. Changing the backend can itself change rounding and greedy output.
 
 This isolates BLAS algorithm selection as a source of divergence. It does not show that link order alone determines the selection. For reproducibility checks on this host, set the variable on **both** processes, use the normal CMake link and take a new reference. Keep the variable out of the shipped presets pending broader performance and quality measurements. All end-to-end attention results above used the default BLAS backend.
+
+## Speculative decoding and concurrent requests
+
+Run from the repository root with the Prefill preset, its tokenizer and GGUF in place.
+Use the Inkling-2-Mini MTP and DFlash2 checkpoints described in [Presets](PRESETS.md).
+Each invocation loads the target once. Keep the same binary and ROCm environment throughout.
+
+```bash
+set -e
+sweep() {
+    python3 tests/ik2_spec_sweep.py --engine build-ik2/tintero \
+        --preset docs/inkling2-mini/ik2-mini-gfx1201-prefill.json "$@"
+}
+sweep >plain1.jsonl 2>plain1.log
+sweep --width 8 --reference plain1.jsonl >plain8.jsonl 2>plain8.log
+sweep --reference plain1.jsonl --draft models/mtp.safetensors >mtp1.jsonl 2>mtp1.log
+for slots in 1 8; do
+    sweep --width "$slots" --reference "plain$slots.jsonl" --draft models/dflash2/model.safetensors \
+        >"df$slots.jsonl" 2>"df$slots.log"
+done
+```
+
+The native server receives the first eight lesson prompts from `tests/ik2_batch_decode.py`
+at temperature zero with a fixed 128-token output. Before each concurrency level, a
+separate wave generates 32 tokens per slot to warm up the server. Each measured wave
+starts together and drains before the next one starts. Eight slots share the preset's
+32,768 positions (4,096 per slot). A dedicated single-slot process gets the full context.
+Prompts are short. These numbers exclude model load, HTTP, tokenization and network time.
+
+* Aggregate throughput divides 1,024 tokens by the sum of wave durations through the last DONE.
+* Per-request decode measures 127 tokens from the first token until DONE. TTFT measures
+  time from wave submission to the first token. Both columns report medians across eight requests.
+* Each JSONL row includes token IDs in prompt order and zero-based indices of responses
+  differing from the reference. A null mismatch field means there was no comparison.
+* Stderr includes `SPEC_METRICS` records. Exclude warmups before summarizing, for example
+  `grep '^SPEC_METRICS ' df1.log | tail -n 8 | python3 tools/spec_metrics.py /dev/stdin`.
+
+### R9700 results on 00ccbb12
+
+One pass per configuration on the same 32 GiB gfx1201 card with IQ4_NL and FP8 KV.
+The HIP backend explicitly rejects batched MTP at startup (`batched HIP drafting requires DFlash2`).
+Single-slot results use the default adaptive controller. Rates are tokens per second.
+
+| Dedicated server | Aggregate | Decode/request | TTFT (ms) | Exact vs plain |
+|---|---:|---:|---:|---:|
+| Plain | 91.6 | 103.1 | 165 | reference |
+| MTP | 89.2 | 100.3 | 164 | 1/8 |
+| DFlash2 | 99.2 | 110.8 | 165 | 0/8 |
+
+DFlash2 accepted 56.1% of all neural proposals (75.2% of decisions), MTP 39.8%
+(65.2% of decisions). These exclude adaptive suffix lookups. DFlash2 improved median
+decode by 7.4% on these prompts. The first changed token followed 48–114 identical
+tokens. A different greedy continuation alone does not establish a quality change.
+No quality scoring or repeatability study was performed on these partial lessons.
+
+| Eight-slot server | Active | Aggregate | Decode/request | TTFT (ms) | Exact vs plain at same load |
+|---|---:|---:|---:|---:|---:|
+| Plain | 1 | 91.2 | 102.8 | 160 | reference |
+| DFlash2 | 1 | 90.2 | 101.7 | 165 | 0/8 |
+| Plain | 2 | 98.8 | 57.5 | 366 | reference |
+| DFlash2 | 2 | 84.9 | 49.0 | 322 | 8/8 |
+| Plain | 4 | 123.2 | 36.2 | 613 | reference |
+| DFlash2 | 4 | 95.7 | 27.4 | 615 | 8/8 |
+| Plain | 8 | 140.1 | 21.1 | 1,189 | reference |
+| DFlash2 | 8 | 102.9 | 15.6 | 1,242 | 8/8 |
+
+The plain eight-slot server matched the dedicated reference on 8/8 prompts when
+serving one request at a time and 1/8 at each higher load. This is why the commands
+compare DFlash2 against plain output at matching concurrency. We also verified this
+by directly comparing the recorded IDs. To compare every row against the dedicated
+server instead, use `--reference plain1.jsonl` throughout.
+
+Keep the existing defaults. Choose plain batching for aggregate throughput on this
+workload. Evaluate dedicated DFlash2 separately when single-stream speed matters and
+a change in greedy output is acceptable. Eight active requests contribute just one
+timed wave, so repeat on representative traffic before sizing a deployment.
