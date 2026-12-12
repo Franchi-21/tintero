@@ -215,6 +215,8 @@ The default `TINTERO_QWEN4_VERIFY_DECODE_MATH=0` dispatches several Q8 kernels o
 
 Use `--sampled` for temperature 1, top-k 20 and top-p 0.95. The default seed is 42. For DFlash2, set `TINTERO_QWEN4_DFLASH_COUPLED=1` to preview a copy of the target RNG and accept only tokens matching the target draw. The default rejection sampler consumes different random draws and can return different sequences under the same seed.
 
+With coupled sampling, try `TINTERO_QWEN4_DFLASH_MIN_P=0.25` to shorten verification. DFlash2 still generates the whole block. The engine always verifies the first proposal and stops before the first subsequent proposal whose sampled token has a draft probability below the threshold. This saves target work on unlikely continuations. The default is 0 (disabled). Values outside [0, 1], greedy drafts and rejection sampling leave verification unchanged.
+
 The following commands take an engine path and the first model shard in the shell variables `engine` and `model`. The edit benchmark generates a CSV processing script with a variable rename request, preceded by enough synthetic log entries to reach the requested input length. It uses the tokenizer embedded in the model. Omit `--suffix-first` to disable suffix drafting for the control.
 
 ```sh

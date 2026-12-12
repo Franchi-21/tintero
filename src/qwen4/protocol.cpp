@@ -48,6 +48,14 @@ int env_int(const char* name, int fallback) {
     return (end && *end == '\0') ? static_cast<int>(val) : fallback;
 }
 
+double dflash_min_p() {
+    const char* value = std::getenv("TINTERO_QWEN4_DFLASH_MIN_P");
+    if (!value) return 0.0;
+    char* end = nullptr;
+    const double p = std::strtod(value, &end);
+    return end != value && *end == 0 && p > 0.0 && p <= 1.0 ? p : 0.0;
+}
+
 class SuffixDraft {
     std::vector<int> tokens_;
     std::vector<int> previous_;
@@ -575,6 +583,8 @@ struct Session {
         const char* reason = "length";
         const bool drafting = gpu_model && gpu_model->has_draft() && !has_images;
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
+        const bool coupled = dflash_drafting && env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
+        const double draft_cutoff = coupled ? dflash_min_p() : 0.0;
         const bool serial_verify = env_flag("TINTERO_QWEN4_SERIAL_VERIFY");
         if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
             throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
@@ -729,7 +739,6 @@ struct Session {
                     continue;
                 }
                 const bool sample_draft = (req.sampling.temp > 0.0) && !env_flag("TINTERO_QWEN4_DFLASH_GREEDY");
-                const bool coupled = env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
                 double uniforms[kMaxDflashVerify] = {};
                 if (sample_draft) {
                     std::uniform_real_distribution<double> udist(0.0, 1.0);
@@ -745,7 +754,7 @@ struct Session {
                 const DraftBatch batch = gpu_model->draft_block(
                     id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
                 const auto t_d1 = Clock::now();
-                const int got = static_cast<int>(batch.steps.size());
+                const int got = batch.verify_count(draft_cutoff);
                 int seq[kMaxDflashVerify + 1];
                 seq[0] = id;
                 for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;

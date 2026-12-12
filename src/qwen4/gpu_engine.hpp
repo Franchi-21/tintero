@@ -21,6 +21,21 @@ struct DraftStep {
 struct DraftBatch {
     std::vector<DraftStep> steps;
     bool probabilistic = false;
+
+    // Always verify the first proposal. Stop before a low-probability
+    // sampled token because later proposals depend on that token.
+    int verify_count(double min_p) const {
+        const int count = static_cast<int>(steps.size());
+        if (probabilistic && min_p > 0.0) {
+            for (int i = 1; i < count; ++i) {
+                const auto& step = steps[i];
+                for (int j = 0; j < step.n_candidates; ++j) {
+                    if (step.cand_ids[j] == step.token && step.cand_probs[j] < min_p) return i;
+                }
+            }
+        }
+        return count;
+    }
 };
 
 class GpuModel {

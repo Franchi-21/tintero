@@ -179,6 +179,8 @@ endif()
 
 if(STRATA_BUILD_TESTS)
   target_compile_definitions(ik2_kernels PRIVATE IK2_TEST_ATTENTION_REFERENCE)
+  add_executable(qwen4_draft_test tests/qwen4_draft_test.cpp)
+  add_test(NAME qwen4_draft_test COMMAND qwen4_draft_test)
   add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
   add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test)
   add_executable(qwen4_ple_file_rows_test tests/qwen4_ple_file_rows_test.cpp)
