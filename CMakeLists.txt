@@ -186,6 +186,10 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_ple_file_rows_test COMMAND qwen4_ple_file_rows_test)
   add_executable(qwen4_lora_test tests/qwen4_lora_test.cpp)
   add_test(NAME qwen4_lora_test COMMAND qwen4_lora_test)
+  add_executable(qwen4_draft_vocab_test tests/qwen4_draft_vocab_test.cpp)
+  add_test(NAME qwen4_draft_vocab_test COMMAND qwen4_draft_vocab_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/qwen4-draft/qwen4-code-es-40960.u32"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/qwen4-draft/qwen4-code-es-81920.u32")
   add_executable(ik2_lora_test tests/ik2_lora_test.cpp)
   target_include_directories(ik2_lora_test PRIVATE src/ik2)
   add_test(NAME ik2_lora_test COMMAND ik2_lora_test)
