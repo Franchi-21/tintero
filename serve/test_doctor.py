@@ -37,7 +37,7 @@ def _write_gguf_str(buf: bytearray, text: str) -> None:
 
 
 def write_synthetic_qwen4_gguf(path: Path, *, general_name: str = "Qwen4-35B-A3B",
-                               ctx: int = 262144) -> None:
+                               ctx: int = 262144, nextn_layers: int = 0) -> None:
     """Create a tiny valid GGUF v3 header with mixed routed-expert quant types, MTP, and PLE."""
     tokens = [*bytes_to_unicode().values(), "ab"]
     kv_entries: list[tuple[str, int, object]] = [
@@ -52,6 +52,7 @@ def write_synthetic_qwen4_gguf(path: Path, *, general_name: str = "Qwen4-35B-A3B
         ("qwen4exp.embedding_length", 4, 2048),
         ("qwen4exp.expert_count", 4, 256),
         ("qwen4exp.expert_used_count", 4, 8),
+        *([] if not nextn_layers else [("qwen4exp.nextn_predict_layers", 4, nextn_layers)]),
         ("tokenizer.ggml.model", 8, "gpt2"),
         ("tokenizer.ggml.pre", 8, "qwen4"),
         ("tokenizer.ggml.tokens", 9, ("string", tokens)),
@@ -67,7 +68,7 @@ def write_synthetic_qwen4_gguf(path: Path, *, general_name: str = "Qwen4-35B-A3B
         ("blk.0.ffn_up_exps.weight", [2048, 256], 21, 0),
         ("blk.0.ffn_down_exps.weight", [2048, 256], 18, 0),
         ("blk.1.ffn_gate_exps.weight", [2048, 256], 12, 0),
-        ("mtp.0.norm.weight", [2048], 0, 0),
+        *([] if nextn_layers else [("mtp.0.norm.weight", [2048], 0, 0)]),
         ("per_layer_token_embd.weight", [256, len(tokens)], 8, 0),
     ]
     buf = bytearray()
@@ -523,6 +524,11 @@ class DoctorGgufAndLogTests(unittest.TestCase):
             self.assertNotIn("SecretAlice", serialized)
             self.assertNotIn("PrivateModels", serialized)
 
+            # Embedded Qwen4 MTP indicated via qwen4exp.nextn_predict_layers (no mtp.* tensor prefix)
+            model_nextn = secret_dir / "qwen4-nextn.gguf"
+            write_synthetic_qwen4_gguf(model_nextn, nextn_layers=1)
+            self.assertTrue(D.probe_gguf(model_nextn)["has_mtp_tensors"])
+
     def test_parse_engine_log_extracts_allowlisted_counters_only(self):
         log_lines = [
             "SECRET_RAW_LOG_LINE C:\\Users\\Alice\\secret.gguf Bearer sk-1234567890",
@@ -700,6 +706,21 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_stream_engine_error_marks_depth_error_skips_reuse_and_keeps_vram(self):
+        res = D._extract_request_result(
+            "prefill_cold", 1, 130848,
+            {"wall_s": 32.0, "ttft_ms": None, "usage": {}, "timings": {}, "finish_reason": "error", "stream_error": False},
+            {"prompt_tokens": 130838, "reused": None, "output_tokens": 0, "prompt_ms": None, "decode_ms": None, "finish": "error"},
+            D.PhaseTelemetrySampler.summarize_window([{"gpu_util": 97.0, "vram_used_mib": 12163.0, "pcie_rx_mb_s": 8900.0}]),
+            D.PhaseTelemetrySampler.summarize_window([]),
+            D.PhaseTelemetrySampler.summarize_window([{"gpu_util": 97.0, "vram_used_mib": 12163.0, "pcie_rx_mb_s": 8900.0}]),
+        )
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["error_code"], "engine_error")
+        agg = D._aggregate_depth([res], [])
+        self.assertEqual(agg["peak_vram_used_mib"], 12163.0)
+        self.assertEqual(agg["cold_prompt_tokens_median"], 130838.0)
 
     def test_overflow_auto_recalibration_recovers_cleanly(self):
         state = _FakeTinteroState(max_context=2048, overflow_first_call=True)

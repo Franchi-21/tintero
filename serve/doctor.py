@@ -1031,13 +1031,13 @@ def probe_gguf(model_path: str | Path | None) -> dict[str, Any]:
     vocab_size = len(vocab) if isinstance(vocab, list) else first_int(f"{prefix}vocab_size")
 
     routed_counts: dict[str, int] = {}
-    has_mtp = False
+    has_mtp = (first_int(f"{prefix}nextn_predict_layers") or 0) > 0
     has_ple = False
     for t in gf.tensors:
         name = t.name
         if name.endswith("_exps.weight") or name.endswith("_exps"):
             routed_counts[t.type_name] = routed_counts.get(t.type_name, 0) + 1
-        if name.startswith("mtp.") or ".mtp." in name:
+        if name.startswith("mtp.") or ".mtp." in name or "nextn" in name:
             has_mtp = True
         if "per_layer" in name or ".ple" in name or name.startswith("ple"):
             has_ple = True
@@ -1330,6 +1330,7 @@ class TinteroClient:
         usage: dict[str, Any] | None = None
         timings: dict[str, Any] | None = None
         finish: str | None = None
+        stream_error = False
         delta_chunks = 0
 
         try:
@@ -1346,6 +1347,8 @@ class TinteroClient:
                         chunk = json.loads(event)
                     except ValueError:
                         continue
+                    if isinstance(chunk.get("error"), dict):
+                        stream_error = True
                     if isinstance(chunk.get("usage"), dict):
                         usage = chunk["usage"]
                     if isinstance(chunk.get("timings"), dict):
@@ -1380,6 +1383,7 @@ class TinteroClient:
             "usage": usage or {},
             "timings": timings or {},
             "finish_reason": finish,
+            "stream_error": stream_error,
             "delta_chunks": delta_chunks,
         }
 
@@ -1777,12 +1781,20 @@ def _extract_request_result(
 
     hit_rate = clean_float(mrow.get("hit_rate"), 4)
     spec_off = mrow.get("spec_off") if isinstance(mrow.get("spec_off"), bool) else None
+    finish_reason = mrow.get("finish") or stream_res.get("finish_reason")
+    failed = bool(
+        stream_res.get("stream_error")
+        or finish_reason == "error"
+        or (output_tokens == 0 and prompt_ms is None and decode_ms is None)
+    )
+    status = "error" if failed else "ok"
+    error_code = "engine_error" if failed else None
 
     return _allow_dict({
         "phase": phase,
         "repeat": repeat,
-        "status": "ok",
-        "error_code": None,
+        "status": status,
+        "error_code": error_code,
         "target_prompt_tokens": target_prompt_tokens,
         "prompt_tokens": prompt_tokens,
         "reused_tokens": reused_tokens,
@@ -1790,7 +1802,7 @@ def _extract_request_result(
         "reuse_ratio": reuse_ratio,
         "output_tokens": output_tokens,
         "engine_generated": engine_generated,
-        "finish_reason": mrow.get("finish") or stream_res.get("finish_reason"),
+        "finish_reason": finish_reason,
         "prompt_ms": prompt_ms,
         "decode_ms": decode_ms,
         "ttft_ms": clean_float(stream_res.get("ttft_ms"), 2),
@@ -1858,6 +1870,7 @@ def _spread_pct(values: list[float]) -> float | None:
 
 
 def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str, Any]]) -> dict[str, Any]:
+    all_runs = cold_runs + reuse_runs
     ok_cold = [r for r in cold_runs if r.get("status") == "ok"]
     ok_reuse = [r for r in reuse_runs if r.get("status") == "ok"]
     all_ok = ok_cold + ok_reuse
@@ -1886,19 +1899,19 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
     cold_pp = nums(ok_cold, "prefill_tok_s")
     cold_tg = nums(ok_cold, "decode_tok_s")
     reuse_tg = nums(ok_reuse, "decode_tok_s")
-    pp_util = tel_nums(ok_cold, "telemetry_prefill", "gpu_util_pct_mean")
-    tg_util = tel_nums(all_ok, "telemetry_decode", "gpu_util_pct_mean")
-    pp_rx = tel_nums(ok_cold, "telemetry_prefill", "pcie_rx_mb_s_mean")
-    tg_rx = tel_nums(all_ok, "telemetry_decode", "pcie_rx_mb_s_mean")
-    pp_tx = tel_nums(ok_cold, "telemetry_prefill", "pcie_tx_mb_s_mean")
-    tg_tx = tel_nums(all_ok, "telemetry_decode", "pcie_tx_mb_s_mean")
-    vram_peaks = tel_nums(all_ok, "telemetry_overall", "vram_used_mib_max")
-    ram_peaks = tel_nums(all_ok, "telemetry_overall", "ram_used_gib_max")
-    pcie_gens = [int(v) for v in tel_nums(all_ok, "telemetry_overall", "pcie_gen_max_observed")]
-    pcie_widths = [int(v) for v in tel_nums(all_ok, "telemetry_overall", "pcie_width_max_observed")]
+    pp_util = tel_nums(cold_runs, "telemetry_prefill", "gpu_util_pct_mean")
+    tg_util = tel_nums(all_runs, "telemetry_decode", "gpu_util_pct_mean")
+    pp_rx = tel_nums(cold_runs, "telemetry_prefill", "pcie_rx_mb_s_mean")
+    tg_rx = tel_nums(all_runs, "telemetry_decode", "pcie_rx_mb_s_mean")
+    pp_tx = tel_nums(cold_runs, "telemetry_prefill", "pcie_tx_mb_s_mean")
+    tg_tx = tel_nums(all_runs, "telemetry_decode", "pcie_tx_mb_s_mean")
+    vram_peaks = tel_nums(all_runs, "telemetry_overall", "vram_used_mib_max")
+    ram_peaks = tel_nums(all_runs, "telemetry_overall", "ram_used_gib_max")
+    pcie_gens = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_gen_max_observed")]
+    pcie_widths = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_width_max_observed")]
 
     return _allow_dict({
-        "cold_prompt_tokens_median": _med(nums(ok_cold, "prompt_tokens")),
+        "cold_prompt_tokens_median": _med(nums(cold_runs, "prompt_tokens")),
         "cold_reused_tokens_median": _med(nums(ok_cold, "reused_tokens")),
         "cold_prompt_ms_median": _med(nums(ok_cold, "prompt_ms")),
         "cold_prefill_tok_s_median": _med(cold_pp),
@@ -2517,6 +2530,16 @@ def render_markdown(report: dict[str, Any]) -> str:
             s = d.get("summary") or {}
             clamp_mark = "*" if d.get("clamped_for_output_reserve") else ""
             actual_str = _fmt(s.get("cold_prompt_tokens_median"), "", 0)
+            if d["status"] == "error":
+                err_codes = sorted({r.get("error_code") or "error" for r in (d.get("cold_runs") or []) if r.get("status") == "error"})
+                err_lbl = f"ERROR ({', '.join(err_codes) or 'error'})"
+                util_col = f"{_fmt(s.get('prefill_gpu_util_pct_mean'), '%', 0)} / {_fmt(s.get('decode_gpu_util_pct_mean'), '%', 0)}"
+                rx_col = f"{_fmt(s.get('prefill_pcie_rx_mb_s_mean'), '', 0)} / {_fmt(s.get('decode_pcie_rx_mb_s_mean'), '', 0)}"
+                vram_col = _fmt(s.get("peak_vram_used_mib"), "", 0)
+                lines.append(
+                    f"| {lbl}{clamp_mark} ({actual_str}) | {err_lbl} | N/A | skipped | N/A | N/A | N/A | {util_col} | {rx_col} | {vram_col} |"
+                )
+                continue
             pp_s = _fmt(s["cold_prompt_ms_median"] / 1000.0, "s", 2) if s.get("cold_prompt_ms_median") is not None else "N/A"
             pp_r = _fmt(s.get("cold_prefill_tok_s_median"), "", 1)
             cold_tg = _fmt(s.get("cold_decode_tok_s_median"), "", 1)
