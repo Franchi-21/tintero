@@ -32,6 +32,12 @@ py -3 -m venv .venv
 .\START-TINTERO.bat --config docs\qwen4\native-q4-k-m.json --model "C:\Models\Qwen4-35B-A3B-Q4_K_M.gguf" --port 8085
 ```
 
+To collect a reproducible, anonymized hardware and multi-depth performance report from Windows PowerShell (or Linux), run [`tintero doctor`](../DOCTOR.md):
+
+```powershell
+.\START-TINTERO.bat doctor --url http://127.0.0.1:8085 --depths 1k,8k,32k,64k,128k,256k --out tintero-doctor-qwen4
+```
+
 ## Build the native CUDA engine
 
 From the repository root, build `tintero` for your installed GPU. For a Tesla T4, select compute capability 7.5.
