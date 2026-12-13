@@ -17160,8 +17160,8 @@ struct GpuModel::Impl {
                 static const bool adapt = env_flag("TINTERO_QWEN4_RECENT_VICTIMS");
                 // As KV grows, old hits can protect stale rows for many rounds.
                 // Recheck capacity after each resize without resetting the history.
-                const bool small = 10 * size_t(cache.total_rows) < 3 * size_t(n_experts) * cache.offload_to_layer.size();
-                const int credit = adapt && small ? 32 : 256;
+                const bool small_pool = 10 * size_t(cache.total_rows) < 3 * size_t(n_experts) * cache.offload_to_layer.size();
+                const int credit = adapt && small_pool ? 32 : 256;
                 int best = -1;
                 int64_t best_rank = 0;
                 for (int step = 0; step < std::min(nrows, 16); ++step) {
