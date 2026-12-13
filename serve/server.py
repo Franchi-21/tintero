@@ -77,6 +77,44 @@ MAC_FREE_SETTLE_BYTES = 1 << 30    # macOS: the old engine's memory is back once
 MAC_FREE_POLL_S = 0.5              # ... between two reads this far apart
 DEFAULT_PORT = 8085
 
+# Strictly allowlisted non-secret, non-path performance knobs exposed via GET /metrics for `tintero doctor`.
+SAFE_RUNTIME_ENV_KEYS = frozenset({
+    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
+    "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
+    "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
+    "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
+    "TINTERO_QWEN4_LAZY_AFTER_PREFILL", "TINTERO_QWEN4_PLE_READ_AHEAD", "TINTERO_QWEN4_PLE_NEXT_WINDOW",
+    "TINTERO_QWEN4_MTP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_MTP_MIN_P",
+    "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_FIRST", "TINTERO_QWEN4_SUFFIX_STATE_ONLY",
+    "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_EDIT",
+    "TINTERO_QWEN4_SAMPLE_VICTIMS", "TINTERO_QWEN4_RECENT_VICTIMS", "TINTERO_QWEN4_COMPACT_MTP",
+    "TINTERO_QWEN4_RETAIN_SHORT", "TINTERO_QWEN4_REQUEST_VICTIMS", "TINTERO_QWEN4_FAST_CACHE_DECAY",
+    "TINTERO_QWEN4_DRAFT_VOCAB", "TINTERO_QWEN4_DRAFT_FIFO", "TINTERO_QWEN4_DRAFT_N",
+    "TINTERO_QWEN4_DFLASH_COUPLED", "TINTERO_QWEN4_DFLASH_MIN_P", "TINTERO_QWEN4_DFLASH_PREFILL_WINDOW",
+    "TINTERO_QWEN4_BATCH", "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_SLOT_PARK_MIB",
+    "TINTERO_QWEN4_VERIFY_DECODE_MATH", "TINTERO_QWEN4_SERIAL_VERIFY", "TINTERO_QWEN4_EXPERT_PROFILE",
+    "TINTERO_QWEN4_CPU_REF", "TINTERO_QWEN4_LIVE_LORA", "TINTERO_QWEN4_LORA_CACHE_MIB",
+    "TINTERO_SPEC_METRICS",
+    "IK2_KV", "IK2_GPU_SERVED", "IK2_BATCH", "IK2_SPARSE_DECODE", "IK2_ABLATE_MODE",
+    "IK2_LIVE_LORA", "IK2_LORA_CACHE_MIB",
+})
+
+
+def safe_runtime_env(env: dict | None) -> dict[str, str]:
+    """Return only allowlisted scalar engine performance settings (never secrets or full paths)."""
+    out: dict[str, str] = {}
+    if not isinstance(env, dict):
+        return out
+    for k in sorted(SAFE_RUNTIME_ENV_KEYS):
+        v = env.get(k)
+        if v is not None and str(v) != "":
+            out[k] = str(v)
+    vocab_file = env.get("TINTERO_QWEN4_DRAFT_VOCAB_FILE")
+    if vocab_file:
+        out["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = Path(str(vocab_file).replace("\\", "/")).name
+    return out
+
 
 def mac_free_bytes() -> int | None:
     """What macOS could give a process now (vm_stat: free, inactive, purgeable and speculative pages), as maya-metal's
@@ -2509,6 +2547,7 @@ class Service:
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.config_path = None                          # the run config (a context change is saved into it)
+        self.runtime_config: dict | None = None          # allowlisted safe config summary for GET /metrics
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
@@ -3093,7 +3132,8 @@ class Service:
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "hardware_static":
-                tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": None, "savings": None}
+                tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": None, "savings": None,
+                **({"runtime_config": dict(self.runtime_config)} if self.runtime_config else {})}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -6206,7 +6246,11 @@ def wrap_up(svc, engine):
 
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Diagnostics: run `tintero.py doctor --help` to generate a reproducible anonymized performance report.",
+    )
     ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: older names, kept for older scripts)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
     ap.add_argument("--model", help="override the GGUF in a preset with an embedded tokenizer")
@@ -6432,6 +6476,15 @@ def main(argv=None) -> int:
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if a.config:
         svc.config_path = str(Path(a.config).resolve())
+    svc.runtime_config = {
+        "backend": cfg.get("backend") or ("mock" if a.engine == "mock" else None),
+        "preset_name": Path(a.config).name if a.config else None,
+        "reasoning_effort": svc.default_effort,
+        "thinking_budget": getattr(svc, "think_budget", 0),
+        "fit_max_tokens": bool(svc.fit_max_tokens),
+        "loop_guard": bool(svc.loop_guard),
+        "env": safe_runtime_env(env if a.engine == "tintero" else os.environ),
+    }
     args = cfg.get("args") or []
     if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
