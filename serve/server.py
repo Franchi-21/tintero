@@ -76,44 +76,7 @@ except OSError:
 MAC_FREE_SETTLE_BYTES = 1 << 30    # macOS: the old engine's memory is back once free memory rises by less than this ...
 MAC_FREE_POLL_S = 0.5              # ... between two reads this far apart
 DEFAULT_PORT = 8085
-
-# Strictly allowlisted non-secret, non-path performance knobs exposed via GET /metrics for `tintero doctor`.
-SAFE_RUNTIME_ENV_KEYS = frozenset({
-    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC_KV",
-    "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
-    "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
-    "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
-    "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
-    "TINTERO_QWEN4_LAZY_AFTER_PREFILL", "TINTERO_QWEN4_PLE_READ_AHEAD", "TINTERO_QWEN4_PLE_NEXT_WINDOW",
-    "TINTERO_QWEN4_MTP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_MTP_MIN_P",
-    "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_FIRST", "TINTERO_QWEN4_SUFFIX_STATE_ONLY",
-    "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_EDIT",
-    "TINTERO_QWEN4_SAMPLE_VICTIMS", "TINTERO_QWEN4_RECENT_VICTIMS", "TINTERO_QWEN4_COMPACT_MTP",
-    "TINTERO_QWEN4_RETAIN_SHORT", "TINTERO_QWEN4_REQUEST_VICTIMS", "TINTERO_QWEN4_FAST_CACHE_DECAY",
-    "TINTERO_QWEN4_DRAFT_VOCAB", "TINTERO_QWEN4_DRAFT_FIFO", "TINTERO_QWEN4_DRAFT_N",
-    "TINTERO_QWEN4_DFLASH_COUPLED", "TINTERO_QWEN4_DFLASH_MIN_P", "TINTERO_QWEN4_DFLASH_PREFILL_WINDOW",
-    "TINTERO_QWEN4_BATCH", "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_SLOT_PARK_MIB",
-    "TINTERO_QWEN4_VERIFY_DECODE_MATH", "TINTERO_QWEN4_SERIAL_VERIFY", "TINTERO_QWEN4_EXPERT_PROFILE",
-    "TINTERO_QWEN4_CPU_REF", "TINTERO_QWEN4_LIVE_LORA", "TINTERO_QWEN4_LORA_CACHE_MIB",
-    "TINTERO_SPEC_METRICS",
-    "IK2_KV", "IK2_GPU_SERVED", "IK2_BATCH", "IK2_SPARSE_DECODE", "IK2_ABLATE_MODE",
-    "IK2_LIVE_LORA", "IK2_LORA_CACHE_MIB",
-})
-
-
-def safe_runtime_env(env: dict | None) -> dict[str, str]:
-    """Return only allowlisted scalar engine performance settings (never secrets or full paths)."""
-    out: dict[str, str] = {}
-    if not isinstance(env, dict):
-        return out
-    for k in sorted(SAFE_RUNTIME_ENV_KEYS):
-        v = env.get(k)
-        if v is not None and str(v) != "":
-            out[k] = str(v)
-    vocab_file = env.get("TINTERO_QWEN4_DRAFT_VOCAB_FILE")
-    if vocab_file:
-        out["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = Path(str(vocab_file).replace("\\", "/")).name
-    return out
+from serve.doctor import SAFE_RUNTIME_ENV_KEYS, safe_runtime_env  # noqa: E402
 
 
 def mac_free_bytes() -> int | None:

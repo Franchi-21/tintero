@@ -948,9 +948,10 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
         self.assertIn('if [ "${1:-}" = "doctor" ]; then', entrypoint)
 
     def test_shell_launchers_and_entrypoint_dispatch_doctor(self):
+        env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
         for script in (ROOT / "tintero.sh", ROOT / "docker/entrypoint.sh"):
             res = subprocess.run([str(script), "doctor", "--help"],
-                                 cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+                                 cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertRegex(res.stdout, r"(?m)^usage: tintero\.py doctor")
 
